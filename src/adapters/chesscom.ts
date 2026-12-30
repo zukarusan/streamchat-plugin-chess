@@ -79,9 +79,29 @@ const MISSING_BROWSER_PATTERNS = [
   'please run the following command to download new browsers',
 ] as const;
 
+const MISSING_CHANNEL_PATTERNS = [
+  'is not installed',
+  'cannot find',
+  'no such file',
+] as const;
+
+export const FALLBACK_BROWSER_CHANNELS = ['chrome', 'msedge'] as const;
+
 export function isMissingBrowserError(err: unknown): boolean {
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return MISSING_BROWSER_PATTERNS.some((pattern) => msg.includes(pattern));
+}
+
+export function isMissingChannelError(err: unknown): boolean {
+  if (isMissingBrowserError(err)) return true;
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  if (
+    msg.includes('distribution') &&
+    (msg.includes('not found') || msg.includes('not installed') || msg.includes('missing'))
+  ) {
+    return true;
+  }
+  return MISSING_CHANNEL_PATTERNS.some((pattern) => msg.includes(pattern));
 }
 
 export function buildLaunchOptions(opts: {
@@ -116,9 +136,13 @@ export function missingBrowserHelpMessage(originalErr: unknown): string {
   );
 }
 
+function abortError(signal?: AbortSignal): unknown {
+  return signal?.reason ?? new DOMException('Aborted', 'AbortError');
+}
+
 async function defaultInstallBrowser(signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) {
-    throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+    throw abortError(signal);
   }
   const proc = Bun.spawn([process.execPath, 'x', 'playwright', 'install', 'chromium'], {
     stdin: 'ignore',
@@ -136,7 +160,7 @@ async function defaultInstallBrowser(signal?: AbortSignal): Promise<void> {
     signal?.removeEventListener('abort', onAbort);
   }
   if (signal?.aborted) {
-    throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+    throw abortError(signal);
   }
   if (exitCode !== 0) {
     throw new Error(`Playwright browser install exited with code ${exitCode}`);
@@ -372,14 +396,15 @@ export class ChessComAdapter implements BoardAdapter {
       if (!isMissingBrowserError(err)) {
         throw err;
       }
-      if (
-        this.autoInstallBrowser &&
-        !this.browserExecutable &&
-        !this.browserChannel &&
-        !this.installAttempted
-      ) {
+      if (this.browserExecutable || this.browserChannel) {
+        throw new Error(missingBrowserHelpMessage(err));
+      }
+      if (this.autoInstallBrowser) {
+        if (this.installAttempted) {
+          throw new Error(missingBrowserHelpMessage(err));
+        }
         if (signal?.aborted) {
-          throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+          throw abortError(signal);
         }
         this.installAttempted = true;
         console.log(
@@ -387,7 +412,7 @@ export class ChessComAdapter implements BoardAdapter {
         );
         await this.installBrowser(signal);
         if (signal?.aborted) {
-          throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+          throw abortError(signal);
         }
         try {
           return await this.launcher(this.userDataDir, launchOptions);
@@ -397,6 +422,27 @@ export class ChessComAdapter implements BoardAdapter {
           }
           throw retryErr;
         }
+      }
+
+      for (const channel of FALLBACK_BROWSER_CHANNELS) {
+        if (signal?.aborted) {
+          throw abortError(signal);
+        }
+        try {
+          const ctx = await this.launcher(
+            this.userDataDir,
+            buildLaunchOptions({ browserChannel: channel }),
+          );
+          console.log(`[chess] bundled Playwright Chromium missing; using system ${channel} browser`);
+          return ctx;
+        } catch (fallbackErr) {
+          if (!isMissingChannelError(fallbackErr)) {
+            throw fallbackErr;
+          }
+        }
+      }
+      if (signal?.aborted) {
+        throw abortError(signal);
       }
       throw new Error(missingBrowserHelpMessage(err));
     }

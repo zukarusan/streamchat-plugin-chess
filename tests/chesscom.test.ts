@@ -4,9 +4,11 @@ import {
   ChessComAdapter,
   ChessComGateError,
   ChessComUnsupportedError,
+  FALLBACK_BROWSER_CHANNELS,
   buildLaunchOptions,
   detectGate,
   isMissingBrowserError,
+  isMissingChannelError,
   squareToCoords,
   type ChessComLaunchOptions,
   type ChessComLauncher,
@@ -463,5 +465,255 @@ describe('ChessComAdapter browser config & auto-install', () => {
     expect((duringErr as Error).name).toBe('AbortError');
     expect(installDuringCalls).toBe(1);
     expect(launchDuringCalls).toBe(1);
+  });
+});
+
+describe('ChessComAdapter system browser fallback', () => {
+  test('isMissingChannelError recognizes missing channel distributions and ignores fatal errors', () => {
+    expect(FALLBACK_BROWSER_CHANNELS).toEqual(['chrome', 'msedge']);
+    expect(isMissingChannelError(new Error("Executable doesn't exist at /missing/chrome"))).toBe(
+      true,
+    );
+    expect(
+      isMissingChannelError(
+        new Error(
+          "browserType.launchPersistentContext: Chromium distribution 'chrome' is not found at C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        ),
+      ),
+    ).toBe(true);
+    expect(isMissingChannelError(new Error("Channel 'msedge' is not installed"))).toBe(true);
+    expect(isMissingChannelError(new Error('Cannot find Google Chrome executable'))).toBe(true);
+    expect(isMissingChannelError(new Error('ENOENT: no such file or directory'))).toBe(true);
+    expect(isMissingChannelError(new Error('EACCES: profile directory locked'))).toBe(false);
+    expect(
+      isMissingChannelError(new Error('Target page, context or browser has been closed')),
+    ).toBe(false);
+  });
+
+  test('falls back to system chrome when bundled Chromium is missing', async () => {
+    const seenOpts: ChessComLaunchOptions[] = [];
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => {
+      logs.push(args.map(String).join(' '));
+    };
+
+    try {
+      const adapter = new ChessComAdapter({
+        ackTosRisk: true,
+        launcher: async (_dir, opts) => {
+          seenOpts.push(opts);
+          if (!opts.channel) {
+            throw new Error("Executable doesn't exist at /missing/chromium");
+          }
+          return makeOkContext();
+        },
+      });
+
+      const state = await adapter.startMatch('blitz');
+      expect(state.gameId).toBe('123456');
+      expect(seenOpts).toEqual([{ headless: false }, { headless: false, channel: 'chrome' }]);
+      expect(logs).toContain(
+        '[chess] bundled Playwright Chromium missing; using system chrome browser',
+      );
+      await adapter.close();
+    } finally {
+      console.log = origLog;
+    }
+  });
+
+  test('tries chrome then falls back to msedge when bundled Chromium and chrome are missing', async () => {
+    const seenOpts: ChessComLaunchOptions[] = [];
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => {
+      logs.push(args.map(String).join(' '));
+    };
+
+    try {
+      const adapter = new ChessComAdapter({
+        ackTosRisk: true,
+        launcher: async (_dir, opts) => {
+          seenOpts.push(opts);
+          if (!opts.channel) {
+            throw new Error("Executable doesn't exist at /missing/chromium");
+          }
+          if (opts.channel === 'chrome') {
+            throw new Error(
+              "browserType.launchPersistentContext: Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome",
+            );
+          }
+          return makeOkContext();
+        },
+      });
+
+      const state = await adapter.startMatch('blitz');
+      expect(state.gameId).toBe('123456');
+      expect(seenOpts).toEqual([
+        { headless: false },
+        { headless: false, channel: 'chrome' },
+        { headless: false, channel: 'msedge' },
+      ]);
+      expect(logs).toContain(
+        '[chess] bundled Playwright Chromium missing; using system msedge browser',
+      );
+      await adapter.close();
+    } finally {
+      console.log = origLog;
+    }
+  });
+
+  test('throws actionable missingBrowserHelpMessage when bundled, chrome, and msedge are all missing', async () => {
+    const seenOpts: ChessComLaunchOptions[] = [];
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      launcher: async (_dir, opts) => {
+        seenOpts.push(opts);
+        if (!opts.channel) {
+          throw new Error("Executable doesn't exist at /missing/chromium");
+        }
+        if (opts.channel === 'chrome') {
+          throw new Error("Chromium distribution 'chrome' is not found at /missing/chrome");
+        }
+        throw new Error("Channel 'msedge' is not installed");
+      },
+    });
+
+    let caught: Error | undefined;
+    try {
+      await adapter.startMatch('blitz');
+    } catch (err) {
+      caught = err as Error;
+    }
+
+    expect(seenOpts).toEqual([
+      { headless: false },
+      { headless: false, channel: 'chrome' },
+      { headless: false, channel: 'msedge' },
+    ]);
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught?.message).toContain("Executable doesn't exist at /missing/chromium");
+    expect(caught?.message).toContain('bun run setup:browser');
+    expect(caught?.message).toContain('CHESSCOM_AUTO_INSTALL_BROWSER=true');
+    expect(caught?.message).toContain('CHESSCOM_BROWSER_CHANNEL=chrome|msedge');
+    expect(caught?.message).toContain('CHESSCOM_BROWSER_EXECUTABLE');
+  });
+
+  test('does not fall back when browserExecutable or browserChannel is explicitly set', async () => {
+    const seenExecOpts: ChessComLaunchOptions[] = [];
+    const execAdapter = new ChessComAdapter({
+      ackTosRisk: true,
+      browserExecutable: '/custom/missing/chrome',
+      launcher: async (_dir, opts) => {
+        seenExecOpts.push(opts);
+        throw new Error("Executable doesn't exist at /custom/missing/chrome");
+      },
+    });
+
+    await expect(execAdapter.startMatch('blitz')).rejects.toThrow('CHESSCOM_BROWSER_EXECUTABLE');
+    expect(seenExecOpts).toEqual([{ headless: false, executablePath: '/custom/missing/chrome' }]);
+
+    const seenChannelOpts: ChessComLaunchOptions[] = [];
+    const channelAdapter = new ChessComAdapter({
+      ackTosRisk: true,
+      browserChannel: 'chrome-beta',
+      launcher: async (_dir, opts) => {
+        seenChannelOpts.push(opts);
+        throw new Error("Executable doesn't exist for channel chrome-beta");
+      },
+    });
+
+    await expect(channelAdapter.startMatch('blitz')).rejects.toThrow(
+      'CHESSCOM_BROWSER_CHANNEL=chrome|msedge',
+    );
+    expect(seenChannelOpts).toEqual([{ headless: false, channel: 'chrome-beta' }]);
+  });
+
+  test('autoInstallBrowser: true takes precedence over system-browser fallback', async () => {
+    let installCalls = 0;
+    const seenOpts: ChessComLaunchOptions[] = [];
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      autoInstallBrowser: true,
+      installBrowser: async () => {
+        installCalls += 1;
+      },
+      launcher: async (_dir, opts) => {
+        seenOpts.push(opts);
+        throw new Error("Executable doesn't exist at /missing/chromium");
+      },
+    });
+
+    await expect(adapter.startMatch('blitz')).rejects.toThrow('bun run setup:browser');
+    expect(installCalls).toBe(1);
+    expect(seenOpts).toEqual([{ headless: false }, { headless: false }]);
+  });
+
+  test('rethrows unrelated error during fallback immediately without trying next channel', async () => {
+    const seenOpts: ChessComLaunchOptions[] = [];
+    const fatalErr = new Error('EACCES: profile directory locked');
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      launcher: async (_dir, opts) => {
+        seenOpts.push(opts);
+        if (!opts.channel) {
+          throw new Error("Executable doesn't exist at /missing/chromium");
+        }
+        throw fatalErr;
+      },
+    });
+
+    await expect(adapter.startMatch('blitz')).rejects.toBe(fatalErr);
+    expect(seenOpts).toEqual([{ headless: false }, { headless: false, channel: 'chrome' }]);
+  });
+
+  test('aborts fallback cleanly with AbortError when signal is aborted', async () => {
+    const acBefore = new AbortController();
+    const seenBeforeOpts: ChessComLaunchOptions[] = [];
+    const beforeAdapter = new ChessComAdapter({
+      ackTosRisk: true,
+      launcher: async (_dir, opts) => {
+        seenBeforeOpts.push(opts);
+        acBefore.abort();
+        throw new Error("Executable doesn't exist at /missing/chromium");
+      },
+    });
+
+    let beforeErr: unknown;
+    try {
+      await beforeAdapter.startMatch('blitz', acBefore.signal);
+    } catch (err) {
+      beforeErr = err;
+    }
+    expect(beforeErr).toBeInstanceOf(Error);
+    expect((beforeErr as Error).name).toBe('AbortError');
+    expect(seenBeforeOpts).toEqual([{ headless: false }]);
+
+    const acDuring = new AbortController();
+    const seenDuringOpts: ChessComLaunchOptions[] = [];
+    const duringAdapter = new ChessComAdapter({
+      ackTosRisk: true,
+      launcher: async (_dir, opts) => {
+        seenDuringOpts.push(opts);
+        if (!opts.channel) {
+          throw new Error("Executable doesn't exist at /missing/chromium");
+        }
+        acDuring.abort();
+        throw new Error("Chromium distribution 'chrome' is not found");
+      },
+    });
+
+    let duringErr: unknown;
+    try {
+      await duringAdapter.startMatch('blitz', acDuring.signal);
+    } catch (err) {
+      duringErr = err;
+    }
+    expect(duringErr).toBeInstanceOf(Error);
+    expect((duringErr as Error).name).toBe('AbortError');
+    expect(seenDuringOpts).toEqual([
+      { headless: false },
+      { headless: false, channel: 'chrome' },
+    ]);
   });
 });
