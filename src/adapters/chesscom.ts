@@ -46,7 +46,7 @@ export class ChessComGameStartTimeoutError extends Error {
 
 export const LIVE_GAME_URL_RE = /\/game(\/live)?\/\d+/i;
 
-// Last verified: never on live site (spec pass only). Every entry is LIVE-CHECK.
+// Last verified: timeControlDropdown & startGameButton via .chesscom-debug/elements.json; remaining entries are LIVE-CHECK.
 export const SELECTORS = {
   board: 'wc-chess-board, chess-board, .board',
   flipped: 'flipped',
@@ -58,6 +58,8 @@ export const SELECTORS = {
   rematch: /rematch/i,
   newGame: /new (game|\d+ min)/i,
   timeControl: (tc: string) => new RegExp(`^\\s*\\d+\\s*\\+?\\s*\\d*\\s*(min)?\\s*${tc}|${tc}`, 'i'),
+  timeControlDropdown: 'button.cc-dropdown-button-component.cc-dropdown-button-full',
+  startGameButton: 'button[data-variant="primary"][data-full-width="true"]',
 } as const;
 
 export function mapGameOver(text: string): { status: GameStatus; winner?: Color } {
@@ -573,14 +575,17 @@ async function defaultPlaywrightLauncher(
       return true;
     },
     clickNewGame: async () => {
-      const btn = pwPage.getByRole('button', { name: SELECTORS.newGame }).first();
+      let btn = pwPage.getByRole('button', { name: SELECTORS.newGame }).first();
+      if ((await btn.count()) === 0) {
+        btn = pwPage.locator(SELECTORS.startGameButton).first();
+      }
       if ((await btn.count()) === 0) return false;
       await btn.click();
       return true;
     },
-    // LIVE-CHECK: text/role locators for chess.com /play/online; unverified against the live DOM.
+    // LIVE-CHECK: text/role locators for chess.com /play/online, with locale-agnostic DOM fallbacks from .chesscom-debug/elements.json.
     selectTimeControl: async (tc: TimeControl) => {
-      const click = async (loc: ReturnType<typeof pwPage.getByRole>): Promise<boolean> => {
+      const click = async (loc: ReturnType<typeof pwPage.locator>): Promise<boolean> => {
         if ((await loc.count()) === 0) return false;
         await loc.click({ timeout: 3000 });
         return true;
@@ -589,7 +594,10 @@ async function defaultPlaywrightLauncher(
       // Plain guest-continue only; CAPTCHA/Cloudflare gates are detected elsewhere and never bypassed.
       await click(pwPage.getByRole('button', { name: guest }).first()).catch(() => false);
       await click(pwPage.getByRole('link', { name: guest }).first()).catch(() => false);
-      const picker = pwPage.getByRole('button', { name: /^\s*\d+(\s*\|\s*\d+)?\s*min\b/i }).first();
+      let picker = pwPage.getByRole('button', { name: /^\s*\d+(\s*\|\s*\d+)?\s*min\b/i }).first();
+      if ((await picker.count()) === 0) {
+        picker = pwPage.locator(SELECTORS.timeControlDropdown).first();
+      }
       if ((await picker.count()) === 0) return false;
       await picker.click({ timeout: 3000 });
       const ui = TIME_CONTROL_UI[tc];
@@ -602,8 +610,24 @@ async function defaultPlaywrightLauncher(
           break;
         }
       }
+      if (!chosen) {
+        for (const opt of ui.options) {
+          const numRe = new RegExp(`\\b${opt}\\s*(?:\\|\\s*\\d+|\\+\\s*\\d*|min|mnt)?\\b`, 'i');
+          const loc = pwPage
+            .getByRole('button', { name: numRe })
+            .and(pwPage.locator(':not(.cc-dropdown-button-full)'))
+            .first();
+          if (await click(loc).catch(() => false)) {
+            chosen = true;
+            break;
+          }
+        }
+      }
       if (!chosen) return false;
-      await click(pwPage.getByRole('button', { name: /^play$/i }).first()).catch(() => false);
+      const started = await click(pwPage.getByRole('button', { name: /^play$/i }).first()).catch(() => false);
+      if (!started) {
+        await click(pwPage.locator(SELECTORS.startGameButton).first()).catch(() => false);
+      }
       return true;
     },
     // LIVE-CHECK: chess.com live-game evidence (visible board plus live URL, move list, or in-game action button).

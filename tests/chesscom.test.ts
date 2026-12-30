@@ -7,6 +7,7 @@ import {
   ChessComUnsupportedError,
   FALLBACK_BROWSER_CHANNELS,
   LIVE_GAME_URL_RE,
+  SELECTORS,
   buildLaunchOptions,
   buildStateFromSanMoves,
   isMissingBrowserError,
@@ -1259,5 +1260,18 @@ describe('ChessComAdapter manualStart', () => {
     const state = await adapter2.startMatch('blitz');
     expect(state.gameId).toBe('202');
     await adapter2.close();
+  });
+});
+
+describe('Chess.com locale-agnostic selectors', () => {
+  test('SELECTORS.timeControlDropdown and startGameButton use stable locale-agnostic selectors without hashed suffixes', () => {
+    expect(SELECTORS.timeControlDropdown).toBe(
+      'button.cc-dropdown-button-component.cc-dropdown-button-full',
+    );
+    expect(SELECTORS.startGameButton).toBe(
+      'button[data-variant="primary"][data-full-width="true"]',
+    );
+    expect(SELECTORS.timeControlDropdown).not.toMatch(/_[0-9a-f]{6,}/i);
+    expect(SELECTORS.startGameButton).not.toMatch(/_[0-9a-f]{6,}/i);
   });
 });
