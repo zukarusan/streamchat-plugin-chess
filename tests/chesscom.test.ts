@@ -52,6 +52,13 @@ describe('ChessComAdapter safety gates', () => {
     expect(detectGate(makeSnap())).toBeNull();
   });
 
+  test('includes captchaFrameUrl in gate reason when provided', () => {
+    expect(
+      detectGate(makeSnap({ hasCaptchaFrame: true, captchaFrameUrl: 'https://challenges.cloudflare.com/cdn-cgi/challenge' })),
+    ).toBe('verification/CAPTCHA frame detected (https://challenges.cloudflare.com/cdn-cgi/challenge)');
+    expect(detectGate(makeSnap({ hasCaptchaFrame: true }))).toBe('verification/CAPTCHA frame detected');
+  });
+
   test('reports gate when time control selector fails behind a late challenge', async () => {
     let n = 0;
     const launcher: ChessComLauncher = async () => ({
