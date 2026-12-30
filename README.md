@@ -59,6 +59,17 @@ See [`.env.example`](.env.example). Never commit secrets (`LICHESS_TOKEN`) or br
 | `CHESSCOM_ACK_TOS_RISK` | `false` | Must be `true` to enable Chess.com Playwright adapter |
 | `CHESSCOM_USER_DATA_DIR` | `.chesscom-profile` | Persistent Chromium profile directory (gitignored) |
 | `CHESSCOM_BASE_URL` | `https://www.chess.com` | Chess.com base URL |
+| `PLUGIN_CONTROL_HOST` | `127.0.0.1` | Loopback bind host (`127.0.0.1`, `localhost`, or `::1` only) |
+| `PLUGIN_CONTROL_PORT` | _(disabled)_ | Opt-in HTTP control port (`CONTROL_PORT` fallback) |
+| `PLUGIN_CONTROL_TOKEN` | _(empty)_ | Optional Bearer token for `/config` endpoints |
+
+## Runtime Control Server
+
+Set `PLUGIN_CONTROL_PORT` (or `CONTROL_PORT`) to enable the loopback HTTP control server and keep the plugin process alive across matches for runtime adapter switching:
+
+- `GET /config` — returns `{ boardAdapter, chesscomAckTosRisk, phase, previewUrl?, switching }` (never returns secrets).
+- `POST /config` — accepts `{ "boardAdapter": "lichess" | "chesscom", "chesscomAckTosRisk"?: boolean }`, closes the active adapter before starting the next one, rejects secret fields (`lichessToken` / `controlToken` -> `400`), and requires `chesscomAckTosRisk: true` before switching to `chesscom`.
+- When `PLUGIN_CONTROL_TOKEN` is set, requests must send `Authorization: Bearer <token>`.
 
 ## Required Gateway Config
 
