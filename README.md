@@ -44,7 +44,7 @@ See [`.env.example`](.env.example). Never commit secrets (`LICHESS_TOKEN`) or br
 
 | Env Var | Default | Notes |
 |---|---|---|
-| `GATEWAY_HTTP_URL` | `http://127.0.0.1:8080` | `streamchat-gateway` HTTP base URL |
+| `GATEWAY_HTTP_URL` | `http://127.0.0.1:18080` | `streamchat-gateway` HTTP base URL |
 | `CHAT_PLATFORMS` | _(all)_ | Comma-separated filter (e.g. `twitch,youtube,kick`) |
 | `CHAT_CHANNELS` | _(all)_ | Comma-separated channel filter |
 | `VOTE_MIN_SECONDS` | `3` | Inclusive minimum window seconds |

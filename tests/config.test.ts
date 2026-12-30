@@ -4,7 +4,7 @@ import { loadConfig } from '../src/config.ts';
 describe('loadConfig', () => {
   test('returns safe defaults', () => {
     const cfg = loadConfig({});
-    expect(cfg.gatewayHttpUrl).toBe('http://127.0.0.1:8080');
+    expect(cfg.gatewayHttpUrl).toBe('http://127.0.0.1:18080');
     expect(cfg.voteMinSeconds).toBe(3);
     expect(cfg.voteMaxSeconds).toBe(10);
     expect(cfg.votePrefix).toBe('!move ');

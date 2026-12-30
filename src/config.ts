@@ -57,7 +57,7 @@ function normalizeHttpUrl(name: string, raw: string): string {
 export function loadConfig(env: Record<string, string | undefined> = process.env): Config {
   const gatewayHttpUrl = normalizeHttpUrl(
     'GATEWAY_HTTP_URL',
-    env.GATEWAY_HTTP_URL || 'http://127.0.0.1:8080',
+    env.GATEWAY_HTTP_URL || 'http://127.0.0.1:18080',
   );
   const voteMinSeconds = parsePositiveInt('VOTE_MIN_SECONDS', env.VOTE_MIN_SECONDS, 3);
   const voteMaxSeconds = parsePositiveInt('VOTE_MAX_SECONDS', env.VOTE_MAX_SECONDS, 10);
