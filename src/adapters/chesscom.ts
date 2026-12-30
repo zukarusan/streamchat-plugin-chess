@@ -21,6 +21,58 @@ export class ChessComGateError extends Error {
   }
 }
 
+export class ChessComBoardError extends Error {
+  constructor(url: string) {
+    super(`Chess.com board not found (selector group: SELECTORS.board) at ${url}`);
+    this.name = 'ChessComBoardError';
+  }
+}
+
+export class ChessComNotYourTurnError extends Error {
+  constructor(uci: string) {
+    super(`Not our turn; refusing to play "${uci}"`);
+    this.name = 'ChessComNotYourTurnError';
+  }
+}
+
+export class ChessComMoveNotAppliedError extends Error {
+  constructor(uci: string) {
+    super(`Chess.com move "${uci}" was not confirmed on the board (move not applied)`);
+    this.name = 'ChessComMoveNotAppliedError';
+  }
+}
+
+// Last verified: never on live site (spec pass only). Every entry is LIVE-CHECK.
+export const SELECTORS = {
+  board: 'wc-chess-board, chess-board, .board',
+  flipped: 'flipped',
+  moveNodes: '.main-line-row .node',
+  moveNodesFallback: '[data-ply] .node-highlight-content',
+  gameOver: '.game-over-modal-content, .game-over-header-component',
+  promotion: (p: string) => `.promotion-piece.${p}, .promotion-piece.w${p}, .promotion-piece.b${p}`,
+  rematch: /rematch/i,
+  newGame: /new (game|\d+ min)/i,
+  timeControl: (tc: string) => new RegExp(`^\\s*\\d+\\s*\\+?\\s*\\d*\\s*(min)?\\s*${tc}|${tc}`, 'i'),
+} as const;
+
+export function mapGameOver(text: string): { status: GameStatus; winner?: Color } {
+  const t = text.toLowerCase();
+  const winner = t.includes('white won') ? 'white' : t.includes('black won') ? 'black' : undefined;
+  let status: GameStatus;
+  if (t.includes('checkmate')) status = 'checkmate';
+  else if (t.includes('resign')) status = 'resign';
+  else if (/draw|stalemate|repetition|insufficient|agreement/.test(t)) status = 'draw';
+  else if (t.includes('time')) status = 'timeout';
+  else status = 'aborted';
+  return { status, winner };
+}
+
+const activeProfiles = new Set<string>();
+/** Test hook: clear leaked profile locks. */
+export function resetProfileLocks(): void {
+  activeProfiles.clear();
+}
+
 export interface Rect {
   x: number;
   y: number;
@@ -36,6 +88,8 @@ export interface ChessComSnapshot {
   sanMoves: string[];
   status: GameStatus;
   winner?: Color;
+  /** Raw game-over modal text; mapped in Node by mapGameOver. */
+  gameOverText?: string;
 }
 
 export interface ChessComPage {
@@ -46,6 +100,9 @@ export interface ChessComPage {
   clickAt(x: number, y: number): Promise<void>;
   clickPromotion(piece: 'q' | 'r' | 'b' | 'n'): Promise<void>;
   clickRematch(): Promise<boolean>;
+  clickNewGame?(): Promise<boolean>;
+  selectTimeControl?(tc: TimeControl): Promise<boolean>;
+  pressEscape?(): Promise<void>;
 }
 
 export interface ChessComContext {
@@ -395,45 +452,34 @@ async function defaultPlaywrightLauncher(
     readSnapshot: async (): Promise<ChessComSnapshot> => {
       const url = pwPage.url();
       const hasCaptchaFrame = pwPage.frames().some((f) => CAPTCHA_FRAME_RE.test(f.url()));
-      const dom = await pwPage.evaluate(() => {
+      const dom = await pwPage.evaluate((sel) => {
         const bodyText = document.body?.innerText ?? '';
-        const board = document.querySelector('wc-chess-board, chess-board, .board');
-        const orientation = board?.classList.contains('flipped') ? 'black' : 'white';
-        const primaryNodes = Array.from(document.querySelectorAll('.main-line-row .node'));
+        const board = document.querySelector(sel.board);
+        const orientation = board?.classList.contains(sel.flipped) ? 'black' : 'white';
+        const primaryNodes = Array.from(document.querySelectorAll(sel.moveNodes));
         const nodes =
           primaryNodes.length > 0
             ? primaryNodes
-            : Array.from(document.querySelectorAll('[data-ply] .node-highlight-content'));
+            : Array.from(document.querySelectorAll(sel.moveNodesFallback));
         const sanMoves = nodes
           .map((el) => (el.textContent ?? '').trim())
           .filter((t) => t.length > 0 && !/^\d+\.+$/.test(t));
-        const gameOver = document.querySelector('.game-over-modal-content, .game-over-header-component');
-        const gameOverText = (gameOver?.textContent ?? '').toLowerCase();
-        let status: 'ongoing' | 'checkmate' | 'draw' | 'resign' | 'timeout' | 'aborted' = 'ongoing';
-        let winner: 'white' | 'black' | undefined;
-        if (gameOver) {
-          if (gameOverText.includes('checkmate')) status = 'checkmate';
-          else if (gameOverText.includes('resign')) status = 'resign';
-          else if (gameOverText.includes('time')) status = 'timeout';
-          else if (gameOverText.includes('abort')) status = 'aborted';
-          else status = 'draw';
-          if (gameOverText.includes('white won')) winner = 'white';
-          else if (gameOverText.includes('black won')) winner = 'black';
-        }
-        return { bodyText, orientation, sanMoves, status, winner } as const;
-      });
+        const gameOver = document.querySelector(sel.gameOver);
+        const gameOverText = gameOver ? (gameOver.textContent ?? '') : undefined;
+        return { bodyText, orientation, sanMoves, gameOverText } as const;
+      }, { board: SELECTORS.board, flipped: SELECTORS.flipped, moveNodes: SELECTORS.moveNodes, moveNodesFallback: SELECTORS.moveNodesFallback, gameOver: SELECTORS.gameOver });
       return {
         url,
         bodyText: dom.bodyText,
         hasCaptchaFrame,
         orientation: dom.orientation,
         sanMoves: dom.sanMoves,
-        status: dom.status,
-        winner: dom.winner,
+        status: 'ongoing',
+        gameOverText: dom.gameOverText,
       };
     },
     boardBox: async () => {
-      const board = pwPage.locator('wc-chess-board, chess-board, .board').first();
+      const board = pwPage.locator(SELECTORS.board).first();
       const box = await board.boundingBox();
       return box ? { x: box.x, y: box.y, width: box.width, height: box.height } : null;
     },
@@ -441,14 +487,28 @@ async function defaultPlaywrightLauncher(
       await pwPage.mouse.click(x, y);
     },
     clickPromotion: async (piece: 'q' | 'r' | 'b' | 'n') => {
-      const selector = `.promotion-piece.${piece}, .promotion-piece.w${piece}, .promotion-piece.b${piece}`;
-      await pwPage.locator(selector).first().click();
+      await pwPage.locator(SELECTORS.promotion(piece)).first().click({ timeout: 3000 });
     },
     clickRematch: async () => {
-      const btn = pwPage.getByRole('button', { name: /rematch/i }).first();
+      const btn = pwPage.getByRole('button', { name: SELECTORS.rematch }).first();
       if ((await btn.count()) === 0) return false;
       await btn.click();
       return true;
+    },
+    clickNewGame: async () => {
+      const btn = pwPage.getByRole('button', { name: SELECTORS.newGame }).first();
+      if ((await btn.count()) === 0) return false;
+      await btn.click();
+      return true;
+    },
+    selectTimeControl: async (tc: TimeControl) => {
+      const btn = pwPage.getByRole('button', { name: SELECTORS.timeControl(tc) }).first();
+      if ((await btn.count()) === 0) return false;
+      await btn.click();
+      return true;
+    },
+    pressEscape: async () => {
+      await pwPage.keyboard.press('Escape');
     },
   };
 
@@ -480,6 +540,12 @@ export class ChessComAdapter implements BoardAdapter {
   private ctx: ChessComContext | null = null;
   private state: GameState | null = null;
   private lastUrl = '';
+  private locked = false;
+
+  private unlock(): void {
+    if (this.locked) activeProfiles.delete(this.userDataDir);
+    this.locked = false;
+  }
   private readonly installState = { attempted: false };
 
   constructor(opts: ChessComAdapterOptions) {
@@ -520,12 +586,13 @@ export class ChessComAdapter implements BoardAdapter {
     if (gate) {
       throw new ChessComGateError(gate);
     }
+    const over = snap.status === 'ongoing' && snap.gameOverText ? mapGameOver(snap.gameOverText) : snap;
     const next = buildStateFromSanMoves(
       extractGameId(snap.url),
       snap.orientation,
       snap.sanMoves,
-      snap.status,
-      snap.winner,
+      over.status,
+      over.winner,
     );
     this.state = next;
     return next;
@@ -536,14 +603,30 @@ export class ChessComAdapter implements BoardAdapter {
       throw signal.reason ?? new DOMException('Aborted', 'AbortError');
     }
     // Always headed (headless: false); never stealth or bypass anti-bot controls.
-    this.ctx = await this.launchContext(signal);
+    if (activeProfiles.has(this.userDataDir)) {
+      throw new Error(`Chess.com profile "${this.userDataDir}" is already in use by another adapter`);
+    }
+    activeProfiles.add(this.userDataDir);
+    this.locked = true;
+    try {
+      this.ctx = await this.launchContext(signal);
+    } catch (err) {
+      this.unlock();
+      throw err;
+    }
     if (signal?.aborted) {
       await this.close();
       throw signal.reason ?? new DOMException('Aborted', 'AbortError');
     }
     const { page } = this.ctx;
     await page.goto(`${this.baseUrl}/play/online`);
-    return this.readVerifiedState(page);
+    const first = await this.readVerifiedState(page);
+    if (page.selectTimeControl && !(await page.selectTimeControl(_timeControl))) {
+      throw new ChessComUnsupportedError(
+        `Chess.com time control "${_timeControl}" selector not found (SELECTORS.timeControl) at ${page.url()}`,
+      );
+    }
+    return first;
   }
 
   async getState(): Promise<GameState> {
@@ -581,14 +664,18 @@ export class ChessComAdapter implements BoardAdapter {
       throw new Error('Chess.com browser session is not started');
     }
 
+    if (this.state.turn !== this.state.myColor) {
+      throw new ChessComNotYourTurnError(uci);
+    }
     const chess = new Chess(this.state.fen);
     const from = uci.slice(0, 2);
     const to = uci.slice(2, 4);
-    const promotion = uci.length > 4 ? (uci[4] as 'q' | 'r' | 'b' | 'n') : undefined;
+    let promotion = uci.length > 4 ? (uci[4] as 'q' | 'r' | 'b' | 'n') : undefined;
     const moved = chess.move({ from, to, promotion });
     if (!moved) {
       throw new Error(`Illegal Chess.com move "${uci}" for FEN ${this.state.fen}`);
     }
+    if (moved.promotion && !promotion) promotion = 'q';
 
     const { page } = this.ctx;
     const snap = await page.readSnapshot();
@@ -599,7 +686,7 @@ export class ChessComAdapter implements BoardAdapter {
 
     const box = await page.boardBox();
     if (!box) {
-      throw new Error('Chess.com board element not found');
+      throw new ChessComBoardError(page.url());
     }
 
     const fromPt = squareToCoords(from, box, this.state.myColor);
@@ -611,16 +698,30 @@ export class ChessComAdapter implements BoardAdapter {
     }
 
     const prevCount = this.state.moves.length;
-    for (let attempt = 0; attempt < this.confirmAttempts; attempt++) {
-      const next = await this.readVerifiedState(page);
-      if (next.moves.length > prevCount || next.status !== 'ongoing') {
-        return next;
+    const confirm = async (): Promise<GameState | null> => {
+      for (let attempt = 0; attempt < this.confirmAttempts; attempt++) {
+        const next = await this.readVerifiedState(page);
+        if (next.moves.length > prevCount || next.status !== 'ongoing') {
+          return next;
+        }
+        if (attempt + 1 < this.confirmAttempts) {
+          await sleep(this.pollIntervalMs, signal);
+        }
       }
-      if (attempt + 1 < this.confirmAttempts) {
-        await sleep(this.pollIntervalMs, signal);
-      }
+      return null;
+    };
+    const first = await confirm();
+    if (first) return first;
+    // Stale selection: clear it and retry once.
+    if (page.pressEscape) {
+      await page.pressEscape();
+      await page.clickAt(fromPt.x, fromPt.y);
+      await page.clickAt(toPt.x, toPt.y);
+      if (promotion) await page.clickPromotion(promotion);
+      const second = await confirm();
+      if (second) return second;
     }
-    throw new Error(`Chess.com move "${uci}" was not confirmed on the board`);
+    throw new ChessComMoveNotAppliedError(uci);
   }
 
   async rematch(signal?: AbortSignal): Promise<GameState | null> {
@@ -628,10 +729,16 @@ export class ChessComAdapter implements BoardAdapter {
       throw signal.reason ?? new DOMException('Aborted', 'AbortError');
     }
     if (!this.ctx) return null;
-    const clicked = await this.ctx.page.clickRematch();
+    const { page } = this.ctx;
+    // One attempt each; never loop-click.
+    const clicked = (await page.clickRematch()) || ((await page.clickNewGame?.()) ?? false);
     if (!clicked) return null;
-    const next = await this.readVerifiedState(this.ctx.page);
-    return next.status === 'ongoing' ? next : null;
+    for (let attempt = 0; attempt < this.confirmAttempts; attempt++) {
+      const next = await this.readVerifiedState(page);
+      if (next.status === 'ongoing' && next.moves.length === 0) return next;
+      await sleep(this.pollIntervalMs, signal);
+    }
+    return null;
   }
 
   previewUrl(): string {
@@ -642,6 +749,7 @@ export class ChessComAdapter implements BoardAdapter {
     const ctx = this.ctx;
     this.ctx = null;
     this.state = null;
+    this.unlock();
     if (ctx) {
       await ctx.close();
     }

@@ -87,3 +87,5 @@ If `hub.publish_filter` is configured on `streamchat-gateway`, it **must** allow
 bun test
 bunx tsc --noEmit
 ```
+
+Chess.com lifecycle (turn guard, promotion default, rematch/new-game fallback) is specified in `openspec/changes/chesscom-cleanroom-play`; selectors are LIVE-CHECK until confirmed by a human on live chess.com.
