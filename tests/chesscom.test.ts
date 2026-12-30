@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import type { BrowserContext } from 'playwright';
 import {
   CHESSCOM_TOS_ERROR,
   ChessComAdapter,
@@ -9,11 +10,14 @@ import {
   detectGate,
   isMissingBrowserError,
   isMissingChannelError,
+  launchPersistentChessComContext,
   squareToCoords,
   type ChessComLaunchOptions,
   type ChessComLauncher,
   type ChessComSnapshot,
+  type PersistentChessComContextOptions,
 } from '../src/adapters/chesscom.ts';
+import { runChessComLogin } from '../src/login-chesscom.ts';
 
 function makeSnap(overrides: Partial<ChessComSnapshot> = {}): ChessComSnapshot {
   return {
@@ -62,7 +66,16 @@ describe('ChessComAdapter safety gates', () => {
     };
 
     const adapter = new ChessComAdapter({ ackTosRisk: true, launcher });
-    await expect(adapter.startMatch('blitz')).rejects.toThrow(ChessComGateError);
+    let caught: unknown;
+    try {
+      await adapter.startMatch('blitz');
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(ChessComGateError);
+    expect((caught as Error).message).toContain(
+      'Run `bun run login:chesscom` to complete login or verification manually in a persistent browser window, close it when done, then restart.',
+    );
     expect(seenOptions).toEqual([{ headless: false }]);
     await adapter.close();
     expect(closed).toBe(true);
@@ -715,5 +728,173 @@ describe('ChessComAdapter system browser fallback', () => {
       { headless: false },
       { headless: false, channel: 'chrome' },
     ]);
+  });
+});
+
+function makeMockBrowserContext(
+  opts: {
+    pagesCount?: number;
+    onGoto?: (url: string) => void;
+    onClose?: () => void;
+  } = {},
+) {
+  const closeListeners: Array<() => void> = [];
+  let closed = false;
+  const page = {
+    goto: async (url: string) => {
+      opts.onGoto?.(url);
+      return null;
+    },
+  };
+  const ctx = {
+    pages: () => (opts.pagesCount === 0 ? [] : [page]),
+    newPage: async () => page,
+    once: (event: string, cb: () => void) => {
+      if (event === 'close') {
+        closeListeners.push(cb);
+      }
+      return ctx;
+    },
+    close: async () => {
+      closed = true;
+      opts.onClose?.();
+    },
+  };
+  return {
+    context: ctx as unknown as BrowserContext,
+    emitClose: () => {
+      for (const cb of closeListeners.splice(0)) {
+        cb();
+      }
+    },
+    isClosed: () => closed,
+  };
+}
+
+describe('launchPersistentChessComContext & login:chesscom helper', () => {
+  test('launchPersistentChessComContext reuses headless: false and chrome -> msedge fallback', async () => {
+    const seenOpts: ChessComLaunchOptions[] = [];
+    const mock = makeMockBrowserContext();
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => {
+      logs.push(args.map(String).join(' '));
+    };
+
+    try {
+      const ctx = await launchPersistentChessComContext({
+        userDataDir: '.chesscom-profile',
+        launch: async (_dir, opts) => {
+          seenOpts.push(opts);
+          if (!opts.channel) {
+            throw new Error("Executable doesn't exist at /missing/chromium");
+          }
+          if (opts.channel === 'chrome') {
+            throw new Error("Chromium distribution 'chrome' is not found");
+          }
+          return mock.context;
+        },
+      });
+      expect(ctx).toBe(mock.context);
+      expect(seenOpts).toEqual([
+        { headless: false },
+        { headless: false, channel: 'chrome' },
+        { headless: false, channel: 'msedge' },
+      ]);
+      expect(logs).toContain(
+        '[chess] bundled Playwright Chromium missing; using system msedge browser',
+      );
+    } finally {
+      console.log = origLog;
+    }
+  });
+
+  test('launchPersistentChessComContext supports autoInstallBrowser and AbortSignal', async () => {
+    const ac = new AbortController();
+    let installCalls = 0;
+    let launchCalls = 0;
+
+    let caught: unknown;
+    try {
+      await launchPersistentChessComContext({
+        userDataDir: '.chesscom-profile',
+        autoInstallBrowser: true,
+        signal: ac.signal,
+        installBrowser: async (sig) => {
+          installCalls += 1;
+          expect(sig).toBe(ac.signal);
+          ac.abort();
+        },
+        launch: async () => {
+          launchCalls += 1;
+          throw new Error("Executable doesn't exist at /missing/chromium");
+        },
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).name).toBe('AbortError');
+    expect(installCalls).toBe(1);
+    expect(launchCalls).toBe(1);
+  });
+
+  test('runChessComLogin opens /play/online without CHESSCOM_ACK_TOS_RISK and waits for close', async () => {
+    const visited: string[] = [];
+    const logs: string[] = [];
+    const seenLaunchOpts: PersistentChessComContextOptions[] = [];
+    const mock = makeMockBrowserContext({
+      pagesCount: 0,
+      onGoto: (url) => visited.push(url),
+    });
+
+    const promise = runChessComLogin({
+      env: {
+        CHESSCOM_USER_DATA_DIR: '  .custom-profile  ',
+        CHESSCOM_BASE_URL: 'https://chess.example.test/',
+        CHESSCOM_BROWSER_CHANNEL: 'chrome',
+        CHESSCOM_AUTO_INSTALL_BROWSER: 'true',
+      },
+      launchContext: async (opts) => {
+        seenLaunchOpts.push(opts);
+        return mock.context;
+      },
+      log: (msg) => logs.push(msg),
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    expect(seenLaunchOpts.length).toBe(1);
+    expect(seenLaunchOpts[0]?.userDataDir).toBe('.custom-profile');
+    expect(seenLaunchOpts[0]?.browserExecutable).toBe('');
+    expect(seenLaunchOpts[0]?.browserChannel).toBe('chrome');
+    expect(seenLaunchOpts[0]?.autoInstallBrowser).toBe(true);
+    expect(visited).toEqual(['https://chess.example.test/play/online']);
+    expect(logs).toEqual([
+      '[chess] Browser opened using profile: .custom-profile',
+      '[chess] Complete Chess.com login / any manual verification inside the browser window.',
+      '[chess] Close the browser window (or press Ctrl+C) when finished, then start the plugin.',
+    ]);
+
+    mock.emitClose();
+    await promise;
+    expect(mock.isClosed()).toBe(false);
+  });
+
+  test('runChessComLogin closes browser cleanly when aborted via signal', async () => {
+    const ac = new AbortController();
+    const mock = makeMockBrowserContext();
+
+    const promise = runChessComLogin({
+      env: {},
+      signal: ac.signal,
+      launchContext: async () => mock.context,
+      log: () => {},
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    ac.abort();
+    await promise;
+    expect(mock.isClosed()).toBe(true);
   });
 });
