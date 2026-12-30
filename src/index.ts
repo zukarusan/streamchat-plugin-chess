@@ -15,6 +15,7 @@ function createAdapter(config: Config): BoardAdapter {
       browserExecutable: config.chesscomBrowserExecutable,
       browserChannel: config.chesscomBrowserChannel,
       autoInstallBrowser: config.chesscomAutoInstallBrowser,
+      manualStart: config.chesscomManualStart,
     });
   }
   return new LichessBotAdapter({

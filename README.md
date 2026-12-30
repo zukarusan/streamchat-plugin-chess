@@ -29,7 +29,7 @@ BOARD_ADAPTER=chesscom CHESSCOM_ACK_TOS_RISK=true bun start
 
 Or use a system browser channel (`CHESSCOM_BROWSER_CHANNEL=chrome` or `msedge`), a custom binary (`CHESSCOM_BROWSER_EXECUTABLE`), or opt-in automatic Chromium download (`CHESSCOM_AUTO_INSTALL_BROWSER=true`). When bundled Playwright Chromium is missing and neither an explicit override nor `CHESSCOM_AUTO_INSTALL_BROWSER=true` is configured, the adapter automatically falls back to system `chrome` then `msedge` channels (always headed).
 
-Run `bun run login:chesscom` first to log in or complete manual verification inside the persistent Chromium profile (`CHESSCOM_USER_DATA_DIR`, gitignored as `.chesscom-profile/`), then close the browser window before starting the plugin. If a login, verification, or CAPTCHA gate appears during play, the plugin aborts cleanly and asks you to run `bun run login:chesscom`.
+Run `bun run login:chesscom` first to log in or complete manual verification inside the persistent Chromium profile (`CHESSCOM_USER_DATA_DIR`, gitignored as `.chesscom-profile/`), then close the browser window before starting the plugin. If a login, verification, or CAPTCHA gate appears during play, the plugin aborts cleanly and asks you to run `bun run login:chesscom`. To start a game manually in the browser instead of auto-selecting a time control, set `CHESSCOM_MANUAL_START=true` and press Enter once the game is live.
 
 ## Mock votes
 
@@ -69,6 +69,7 @@ See [`.env.example`](.env.example). Never commit secrets (`LICHESS_TOKEN`) or br
 | `CHESSCOM_BROWSER_EXECUTABLE` | _(empty)_ | Custom browser executable path (mutually exclusive with `CHESSCOM_BROWSER_CHANNEL`) |
 | `CHESSCOM_BROWSER_CHANNEL` | _(empty)_ | System browser channel, e.g. `chrome` or `msedge` (auto-falls back to `chrome` then `msedge` when unset and bundled Chromium is missing; mutually exclusive with `CHESSCOM_BROWSER_EXECUTABLE`) |
 | `CHESSCOM_AUTO_INSTALL_BROWSER` | `false` | Opt-in: run `bun x playwright install chromium` once on missing Playwright Chromium |
+| `CHESSCOM_MANUAL_START` | `false` | Opt-in: skip auto time-control selection and wait for Enter after manually starting a game |
 | `PLUGIN_CONTROL_HOST` | `127.0.0.1` | Loopback bind host (`127.0.0.1`, `localhost`, or `::1` only) |
 | `PLUGIN_CONTROL_PORT` | _(disabled)_ | Opt-in HTTP control port (`CONTROL_PORT` fallback) |
 | `PLUGIN_CONTROL_TOKEN` | _(empty)_ | Optional Bearer token for `/config` endpoints |

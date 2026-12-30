@@ -161,6 +161,8 @@ export interface ChessComAdapterOptions {
   browserExecutable?: string;
   browserChannel?: string;
   autoInstallBrowser?: boolean;
+  manualStart?: boolean;
+  waitForManualReady?: (signal?: AbortSignal) => Promise<void>;
   installBrowser?: (signal?: AbortSignal) => Promise<void>;
   launcher?: ChessComLauncher;
   pollIntervalMs?: number;
@@ -233,6 +235,34 @@ export function missingBrowserHelpMessage(originalErr: unknown): string {
 
 function abortError(signal?: AbortSignal): unknown {
   return signal?.reason ?? new DOMException('Aborted', 'AbortError');
+}
+
+async function defaultWaitForManualReady(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    throw abortError(signal);
+  }
+  console.log(
+    '[chess] start a game manually in the browser (complete any login/verification yourself), then press Enter...',
+  );
+  await new Promise<void>((resolve, reject) => {
+    const stdin = process.stdin;
+    const cleanup = () => {
+      stdin.removeListener('data', onData);
+      signal?.removeEventListener('abort', onAbort);
+      stdin.pause();
+    };
+    const onData = () => {
+      cleanup();
+      resolve();
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(abortError(signal));
+    };
+    stdin.once('data', onData);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    stdin.resume();
+  });
 }
 
 async function defaultInstallBrowser(signal?: AbortSignal): Promise<void> {
@@ -652,6 +682,8 @@ export class ChessComAdapter implements BoardAdapter {
   private readonly browserExecutable: string;
   private readonly browserChannel: string;
   private readonly autoInstallBrowser: boolean;
+  private readonly manualStart: boolean;
+  private readonly waitForManualReady: (signal?: AbortSignal) => Promise<void>;
   private readonly installBrowser: (signal?: AbortSignal) => Promise<void>;
   private readonly launcher: ChessComLauncher;
   private readonly pollIntervalMs: number;
@@ -681,6 +713,8 @@ export class ChessComAdapter implements BoardAdapter {
       throw new Error('Cannot set both browserExecutable and browserChannel');
     }
     this.autoInstallBrowser = Boolean(opts.autoInstallBrowser);
+    this.manualStart = Boolean(opts.manualStart);
+    this.waitForManualReady = opts.waitForManualReady ?? defaultWaitForManualReady;
     this.installBrowser = opts.installBrowser ?? defaultInstallBrowser;
     this.launcher = opts.launcher ?? defaultPlaywrightLauncher;
     this.pollIntervalMs = opts.pollIntervalMs ?? 500;
@@ -782,6 +816,18 @@ export class ChessComAdapter implements BoardAdapter {
     const { page } = this.ctx;
     try {
       await page.goto(`${this.baseUrl}/play/online`);
+      if (this.manualStart) {
+        await this.waitForManualReady(signal);
+        const state = await this.readVerifiedState(page, false);
+        if (page.isGameLive && !(await page.isGameLive())) {
+          throw new ChessComGameStartTimeoutError(
+            0,
+            page.url(),
+            '; game not live yet after manual start signal',
+          );
+        }
+        return state;
+      }
       const first = await this.readVerifiedState(page, false);
       if (page.selectTimeControl && !(await page.selectTimeControl(_timeControl))) {
         const gate = detectGate(await page.readSnapshot());
