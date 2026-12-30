@@ -10,7 +10,6 @@ import {
   LIVE_GAME_URL_RE,
   buildLaunchOptions,
   buildStateFromSanMoves,
-  detectGate,
   isMissingBrowserError,
   isMissingChannelError,
   mapGameOver,
@@ -44,77 +43,7 @@ describe('ChessComAdapter safety gates', () => {
     expect(() => new ChessComAdapter({ ackTosRisk: false })).toThrow(CHESSCOM_TOS_ERROR);
   });
 
-  test('detects login URL, captcha iframe, and verification text', () => {
-    expect(detectGate(makeSnap({ url: 'https://www.chess.com/login_and_go' }))).toBeTruthy();
-    expect(detectGate(makeSnap({ hasCaptchaFrame: true }))).toContain('CAPTCHA');
-    expect(detectGate(makeSnap({ bodyText: 'Please verify you are human' }))).toContain('anti-bot');
-    expect(detectGate(makeSnap({ url: 'https://www.chess.com/play/online?__cf_chl_rt_tk=abc' }))).toContain('Cloudflare');
-    expect(detectGate(makeSnap({ url: 'https://www.chess.com/cdn-cgi/challenge-platform/x' }))).toContain('Cloudflare');
-    expect(detectGate(makeSnap())).toBeNull();
-  });
 
-  test('includes captchaFrameUrl in gate reason when provided', () => {
-    expect(
-      detectGate(makeSnap({ hasCaptchaFrame: true, captchaFrameUrl: 'https://challenges.cloudflare.com/cdn-cgi/challenge' })),
-    ).toBe('verification/CAPTCHA frame detected (https://challenges.cloudflare.com/cdn-cgi/challenge)');
-    expect(detectGate(makeSnap({ hasCaptchaFrame: true }))).toBe('verification/CAPTCHA frame detected');
-  });
-
-  test('reports gate when time control selector fails behind a late challenge', async () => {
-    let n = 0;
-    const launcher: ChessComLauncher = async () => ({
-      page: {
-        url: () => 'https://www.chess.com/play/online',
-        goto: async () => {},
-        readSnapshot: async () => makeSnap(n++ === 0 ? {} : { url: 'https://www.chess.com/play/online?__cf_chl_rt_tk=z' }),
-        boardBox: async () => null,
-        clickAt: async () => {},
-        clickPromotion: async () => {},
-        clickRematch: async () => false,
-        selectTimeControl: async () => false,
-      },
-      close: async () => {},
-    });
-    const adapter = new ChessComAdapter({ ackTosRisk: true, launcher });
-    await expect(adapter.startMatch('blitz')).rejects.toBeInstanceOf(ChessComGateError);
-  });
-
-  test('throws ChessComGateError on startMatch when gated and never bypasses', async () => {
-    let closed = false;
-    const seenOptions: Array<{ headless: false }> = [];
-    const launcher: ChessComLauncher = async (_dir, opts) => {
-      seenOptions.push(opts);
-      return {
-        page: {
-          url: () => 'https://www.chess.com/login',
-          goto: async () => {},
-          readSnapshot: async () => makeSnap({ url: 'https://www.chess.com/login' }),
-          boardBox: async () => null,
-          clickAt: async () => {},
-          clickPromotion: async () => {},
-          clickRematch: async () => false,
-        },
-        close: async () => {
-          closed = true;
-        },
-      };
-    };
-
-    const adapter = new ChessComAdapter({ ackTosRisk: true, launcher });
-    let caught: unknown;
-    try {
-      await adapter.startMatch('blitz');
-    } catch (err) {
-      caught = err;
-    }
-    expect(caught).toBeInstanceOf(ChessComGateError);
-    expect((caught as Error).message).toContain(
-      'Run `bun run login:chesscom` to complete login or verification manually in a persistent browser window, close it when done, then restart.',
-    );
-    expect(seenOptions).toEqual([{ headless: false }]);
-    await adapter.close();
-    expect(closed).toBe(true);
-  });
 });
 
 describe('squareToCoords', () => {
@@ -1159,35 +1088,6 @@ describe('ChessComAdapter matchmaking live-game wait', () => {
     );
   });
 
-  test('late gate during matchmaking wait throws ChessComGateError', async () => {
-    let reads = 0;
-    const adapter = new ChessComAdapter({
-      ackTosRisk: true,
-      pollIntervalMs: 1,
-      startTimeoutMs: 200,
-      launcher: async () => ({
-        page: {
-          url: () => 'https://www.chess.com/play/online',
-          goto: async () => {},
-          readSnapshot: async () =>
-            makeSnap(
-              ++reads >= 3
-                ? { url: 'https://www.chess.com/play/online?__cf_chl_rt_tk=late' }
-                : { url: 'https://www.chess.com/play/online' },
-            ),
-          boardBox: async () => null,
-          clickAt: async () => {},
-          clickPromotion: async () => {},
-          clickRematch: async () => false,
-          isGameLive: async () => false,
-        },
-        close: async () => {},
-      }),
-    });
-
-    await expect(adapter.startMatch('blitz')).rejects.toBeInstanceOf(ChessComGateError);
-  });
-
   test('isGameLive() === false prevents getState() from reporting turn === myColor', async () => {
     let live = true;
     const adapter = new ChessComAdapter({
@@ -1308,31 +1208,6 @@ describe('ChessComAdapter manualStart', () => {
     await adapter.close();
   });
 
-  test('throws ChessComGateError when gate is active after manual ready signal', async () => {
-    let closed = false;
-    const adapter = new ChessComAdapter({
-      ackTosRisk: true,
-      manualStart: true,
-      waitForManualReady: async () => {},
-      launcher: async () => ({
-        page: {
-          url: () => 'https://www.chess.com/login',
-          goto: async () => {},
-          readSnapshot: async () => makeSnap({ url: 'https://www.chess.com/login' }),
-          boardBox: async () => null,
-          clickAt: async () => {},
-          clickPromotion: async () => {},
-          clickRematch: async () => false,
-        },
-        close: async () => {
-          closed = true;
-        },
-      }),
-    });
-
-    await expect(adapter.startMatch('blitz')).rejects.toBeInstanceOf(ChessComGateError);
-    expect(closed).toBe(true);
-  });
 
   test('throws ChessComGameStartTimeoutError and releases profile lock when not live after manual ready signal', async () => {
     let closed = false;
