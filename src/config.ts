@@ -21,6 +21,7 @@ export interface Config {
   chesscomBrowserExecutable: string;
   chesscomBrowserChannel: string;
   chesscomAutoInstallBrowser: boolean;
+  chesscomManualStart: boolean;
   controlHost: string;
   controlPort: number | null;
   controlToken: string;
@@ -134,6 +135,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   }
   const autoInstallRaw = (env.CHESSCOM_AUTO_INSTALL_BROWSER || '').trim().toLowerCase();
   const chesscomAutoInstallBrowser = autoInstallRaw === 'true' || autoInstallRaw === '1';
+  const manualStartRaw = (env.CHESSCOM_MANUAL_START || '').trim().toLowerCase();
+  const chesscomManualStart = manualStartRaw === 'true' || manualStartRaw === '1';
 
   const controlHost = validateControlHost(
     env.PLUGIN_CONTROL_HOST !== undefined && env.PLUGIN_CONTROL_HOST.trim() !== ''
@@ -166,6 +169,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     chesscomBrowserExecutable,
     chesscomBrowserChannel,
     chesscomAutoInstallBrowser,
+    chesscomManualStart,
     controlHost,
     controlPort,
     controlToken,

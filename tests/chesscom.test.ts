@@ -1243,3 +1243,129 @@ describe('ChessComAdapter matchmaking live-game wait', () => {
     await adapter.close();
   });
 });
+
+describe('ChessComAdapter manualStart', () => {
+  test('skips selectTimeControl, awaits waitForManualReady, and returns state when live and ungated', async () => {
+    let gotoUrl = '';
+    let selectCalls = 0;
+    let readyCalls = 0;
+    let liveChecks = 0;
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      manualStart: true,
+      waitForManualReady: async () => {
+        readyCalls += 1;
+      },
+      launcher: async () => ({
+        page: {
+          url: () => 'https://www.chess.com/game/live/101',
+          goto: async (url) => {
+            gotoUrl = url;
+          },
+          readSnapshot: async () => makeSnap({ url: 'https://www.chess.com/game/live/101' }),
+          boardBox: async () => null,
+          clickAt: async () => {},
+          clickPromotion: async () => {},
+          clickRematch: async () => false,
+          selectTimeControl: async () => {
+            selectCalls += 1;
+            return true;
+          },
+          isGameLive: async () => {
+            liveChecks += 1;
+            return true;
+          },
+        },
+        close: async () => {},
+      }),
+    });
+
+    const state = await adapter.startMatch('blitz');
+    expect(gotoUrl).toBe('https://www.chess.com/play/online');
+    expect(selectCalls).toBe(0);
+    expect(readyCalls).toBe(1);
+    expect(liveChecks).toBe(1);
+    expect(state.gameId).toBe('101');
+    expect(state.status).toBe('ongoing');
+    await adapter.close();
+  });
+
+  test('throws ChessComGateError when gate is active after manual ready signal', async () => {
+    let closed = false;
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      manualStart: true,
+      waitForManualReady: async () => {},
+      launcher: async () => ({
+        page: {
+          url: () => 'https://www.chess.com/login',
+          goto: async () => {},
+          readSnapshot: async () => makeSnap({ url: 'https://www.chess.com/login' }),
+          boardBox: async () => null,
+          clickAt: async () => {},
+          clickPromotion: async () => {},
+          clickRematch: async () => false,
+        },
+        close: async () => {
+          closed = true;
+        },
+      }),
+    });
+
+    await expect(adapter.startMatch('blitz')).rejects.toBeInstanceOf(ChessComGateError);
+    expect(closed).toBe(true);
+  });
+
+  test('throws ChessComGameStartTimeoutError and releases profile lock when not live after manual ready signal', async () => {
+    let closed = false;
+    const launcher: ChessComLauncher = async () => ({
+      page: {
+        url: () => 'https://www.chess.com/play/online',
+        goto: async () => {},
+        readSnapshot: async () => makeSnap({ url: 'https://www.chess.com/play/online' }),
+        boardBox: async () => null,
+        clickAt: async () => {},
+        clickPromotion: async () => {},
+        clickRematch: async () => false,
+        isGameLive: async () => false,
+      },
+      close: async () => {
+        closed = true;
+      },
+    });
+
+    const adapter1 = new ChessComAdapter({
+      ackTosRisk: true,
+      userDataDir: 'manual-start-lock-test',
+      manualStart: true,
+      waitForManualReady: async () => {},
+      launcher,
+    });
+    await expect(adapter1.startMatch('blitz')).rejects.toBeInstanceOf(ChessComGameStartTimeoutError);
+    expect(closed).toBe(true);
+
+    // Profile lock must be released so a second adapter can acquire the same userDataDir.
+    const adapter2 = new ChessComAdapter({
+      ackTosRisk: true,
+      userDataDir: 'manual-start-lock-test',
+      manualStart: true,
+      waitForManualReady: async () => {},
+      launcher: async () => ({
+        page: {
+          url: () => 'https://www.chess.com/game/live/202',
+          goto: async () => {},
+          readSnapshot: async () => makeSnap({ url: 'https://www.chess.com/game/live/202' }),
+          boardBox: async () => null,
+          clickAt: async () => {},
+          clickPromotion: async () => {},
+          clickRematch: async () => false,
+          isGameLive: async () => true,
+        },
+        close: async () => {},
+      }),
+    });
+    const state = await adapter2.startMatch('blitz');
+    expect(state.gameId).toBe('202');
+    await adapter2.close();
+  });
+});
