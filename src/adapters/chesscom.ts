@@ -44,12 +44,20 @@ export class ChessComMoveNotAppliedError extends Error {
   }
 }
 
+export class ChessComGameStartTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`Chess.com game did not start within ${timeoutMs}ms (matchmaking timeout)`);
+    this.name = 'ChessComGameStartTimeoutError';
+  }
+}
+
 // Last verified: never on live site (spec pass only). Every entry is LIVE-CHECK.
 export const SELECTORS = {
   board: 'wc-chess-board, chess-board, .board',
   flipped: 'flipped',
   moveNodes: '.main-line-row .node',
   moveNodesFallback: '[data-ply] .node-highlight-content',
+  clock: '.clock-component, [data-cy*="clock"], .clock-player-turn',
   gameOver: '.game-over-modal-content, .game-over-header-component',
   promotion: (p: string) => `.promotion-piece.${p}, .promotion-piece.w${p}, .promotion-piece.b${p}`,
   rematch: /rematch/i,
@@ -104,6 +112,8 @@ export interface ChessComPage {
   clickRematch(): Promise<boolean>;
   clickNewGame?(): Promise<boolean>;
   selectTimeControl?(tc: TimeControl): Promise<boolean>;
+  /** Returns true when a real game has started (not still matchmaking / pre-game). */
+  isGameLive?(): Promise<boolean>;
   pressEscape?(): Promise<void>;
   /** Writes screenshot + visible-control JSON into dir (no cookies/storage/body HTML). */
   dumpDiagnostics?(dir: string): Promise<void>;
@@ -151,6 +161,7 @@ export interface ChessComAdapterOptions {
   launcher?: ChessComLauncher;
   pollIntervalMs?: number;
   confirmAttempts?: number;
+  startTimeoutMs?: number;
 }
 
 const MISSING_BROWSER_PATTERNS = [
@@ -545,6 +556,31 @@ async function defaultPlaywrightLauncher(
       await click(pwPage.getByRole('button', { name: /^play$/i }).first()).catch(() => false);
       return true;
     },
+    // LIVE-CHECK: chess.com live-game evidence (visible board plus clock or move list).
+    isGameLive: async () =>
+      pwPage.evaluate(
+        (sel) => {
+          const board = document.querySelector(sel.board) as HTMLElement | null;
+          if (!board) return false;
+          const boardRect = board.getBoundingClientRect();
+          if (boardRect.width <= 0 || boardRect.height <= 0) return false;
+          const hasClock = Array.from(document.querySelectorAll(sel.clock)).some((el) => {
+            const r = (el as HTMLElement).getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          });
+          if (hasClock) return true;
+          return (
+            document.querySelectorAll(sel.moveNodes).length > 0 ||
+            document.querySelectorAll(sel.moveNodesFallback).length > 0
+          );
+        },
+        {
+          board: SELECTORS.board,
+          clock: SELECTORS.clock,
+          moveNodes: SELECTORS.moveNodes,
+          moveNodesFallback: SELECTORS.moveNodesFallback,
+        },
+      ),
     dumpDiagnostics: async (dir: string) => {
       await pwPage.screenshot({ path: resolve(dir, 'screenshot.png') });
       const items = await pwPage.evaluate(() =>
@@ -594,6 +630,7 @@ export class ChessComAdapter implements BoardAdapter {
   private readonly launcher: ChessComLauncher;
   private readonly pollIntervalMs: number;
   private readonly confirmAttempts: number;
+  private readonly startTimeoutMs: number;
 
   private ctx: ChessComContext | null = null;
   private state: GameState | null = null;
@@ -622,6 +659,7 @@ export class ChessComAdapter implements BoardAdapter {
     this.launcher = opts.launcher ?? defaultPlaywrightLauncher;
     this.pollIntervalMs = opts.pollIntervalMs ?? 500;
     this.confirmAttempts = opts.confirmAttempts ?? 10;
+    this.startTimeoutMs = opts.startTimeoutMs ?? 120_000;
   }
 
   private async launchContext(signal?: AbortSignal): Promise<ChessComContext> {
@@ -637,7 +675,7 @@ export class ChessComAdapter implements BoardAdapter {
     });
   }
 
-  private async readVerifiedState(page: ChessComPage): Promise<GameState> {
+  private async readVerifiedState(page: ChessComPage, checkLive = true): Promise<GameState> {
     const snap = await page.readSnapshot();
     this.lastUrl = snap.url;
     const gate = detectGate(snap);
@@ -652,8 +690,34 @@ export class ChessComAdapter implements BoardAdapter {
       over.status,
       over.winner,
     );
+    if (checkLive && page.isGameLive && next.status === 'ongoing' && !(await page.isGameLive())) {
+      next.turn = next.myColor === 'white' ? 'black' : 'white';
+    }
     this.state = next;
     return next;
+  }
+
+  private async waitForGameLive(
+    page: ChessComPage,
+    signal?: AbortSignal,
+    requireFreshOngoing = false,
+  ): Promise<GameState> {
+    const deadline = Date.now() + this.startTimeoutMs;
+    console.log('[chess] matchmaking...');
+    while (true) {
+      if (signal?.aborted) {
+        throw abortError(signal);
+      }
+      const next = await this.readVerifiedState(page, false);
+      const ready = !requireFreshOngoing || (next.status === 'ongoing' && next.moves.length === 0);
+      if (ready && (await page.isGameLive!())) {
+        return next;
+      }
+      if (Date.now() >= deadline) {
+        throw new ChessComGameStartTimeoutError(this.startTimeoutMs);
+      }
+      await sleep(this.pollIntervalMs, signal);
+    }
   }
 
   async startMatch(_timeControl: TimeControl, signal?: AbortSignal): Promise<GameState> {
@@ -679,7 +743,7 @@ export class ChessComAdapter implements BoardAdapter {
     const { page } = this.ctx;
     try {
       await page.goto(`${this.baseUrl}/play/online`);
-      const first = await this.readVerifiedState(page);
+      const first = await this.readVerifiedState(page, false);
       if (page.selectTimeControl && !(await page.selectTimeControl(_timeControl))) {
         const gate = detectGate(await page.readSnapshot());
         if (gate) {
@@ -699,6 +763,9 @@ export class ChessComAdapter implements BoardAdapter {
         throw new ChessComUnsupportedError(
           `Chess.com time control "${_timeControl}" selector not found (SELECTORS.timeControl) at ${page.url()}${diag}`,
         );
+      }
+      if (page.isGameLive) {
+        return await this.waitForGameLive(page, signal);
       }
       return first;
     } catch (err) {
@@ -782,7 +849,7 @@ export class ChessComAdapter implements BoardAdapter {
     const prevCount = this.state.moves.length;
     const confirm = async (): Promise<GameState | null> => {
       for (let attempt = 0; attempt < this.confirmAttempts; attempt++) {
-        const next = await this.readVerifiedState(page);
+        const next = await this.readVerifiedState(page, false);
         if (next.moves.length > prevCount || next.status !== 'ongoing') {
           return next;
         }
@@ -815,6 +882,9 @@ export class ChessComAdapter implements BoardAdapter {
     // One attempt each; never loop-click.
     const clicked = (await page.clickRematch()) || ((await page.clickNewGame?.()) ?? false);
     if (!clicked) return null;
+    if (page.isGameLive) {
+      return await this.waitForGameLive(page, signal, true);
+    }
     for (let attempt = 0; attempt < this.confirmAttempts; attempt++) {
       const next = await this.readVerifiedState(page);
       if (next.status === 'ongoing' && next.moves.length === 0) return next;

@@ -3,6 +3,7 @@ import type { BrowserContext } from 'playwright';
 import {
   CHESSCOM_TOS_ERROR,
   ChessComAdapter,
+  ChessComGameStartTimeoutError,
   ChessComGateError,
   ChessComUnsupportedError,
   FALLBACK_BROWSER_CHANNELS,
@@ -1029,4 +1030,186 @@ test('submitMove waits boundedly for board then throws ChessComBoardError', asyn
   await expect(a.submitMove('e2e4')).rejects.toThrow('board not found');
   expect(calls).toBe(3);
   await a.close();
+});
+
+describe('ChessComAdapter matchmaking live-game wait', () => {
+  test('startMatch waits until isGameLive() flips true before returning', async () => {
+    let liveChecks = 0;
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => {
+      logs.push(args.map(String).join(' '));
+    };
+    try {
+      const adapter = new ChessComAdapter({
+        ackTosRisk: true,
+        pollIntervalMs: 1,
+        startTimeoutMs: 200,
+        launcher: async () => ({
+          page: {
+            url: () => 'https://www.chess.com/game/live/42',
+            goto: async () => {},
+            readSnapshot: async () => makeSnap({ url: 'https://www.chess.com/game/live/42', orientation: 'white' }),
+            boardBox: async () => ({ x: 0, y: 0, width: 800, height: 800 }),
+            clickAt: async () => {},
+            clickPromotion: async () => {},
+            clickRematch: async () => false,
+            selectTimeControl: async () => true,
+            isGameLive: async () => ++liveChecks >= 3,
+          },
+          close: async () => {},
+        }),
+      });
+
+      const state = await adapter.startMatch('blitz');
+      expect(liveChecks).toBe(3);
+      expect(state.status).toBe('ongoing');
+      expect(state.turn).toBe('white');
+      expect(logs).toContain('[chess] matchmaking...');
+      await adapter.close();
+    } finally {
+      console.log = origLog;
+    }
+  });
+
+  test('startMatch throws ChessComGameStartTimeoutError on timeout and releases profile lock', async () => {
+    let closed = false;
+    const launcher: ChessComLauncher = async () => ({
+      page: {
+        url: () => 'https://www.chess.com/play/online',
+        goto: async () => {},
+        readSnapshot: async () => makeSnap({ url: 'https://www.chess.com/play/online' }),
+        boardBox: async () => null,
+        clickAt: async () => {},
+        clickPromotion: async () => {},
+        clickRematch: async () => false,
+        isGameLive: async () => false,
+      },
+      close: async () => {
+        closed = true;
+      },
+    });
+
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      userDataDir: '.timeout-profile',
+      pollIntervalMs: 5,
+      startTimeoutMs: 15,
+      launcher,
+    });
+    await expect(adapter.startMatch('blitz')).rejects.toBeInstanceOf(ChessComGameStartTimeoutError);
+    expect(closed).toBe(true);
+
+    // Profile lock must be released so a second adapter can start on the same profile.
+    const second = new ChessComAdapter({
+      ackTosRisk: true,
+      userDataDir: '.timeout-profile',
+      launcher: async () => makeOkContext(),
+    });
+    const state = await second.startMatch('blitz');
+    expect(state.gameId).toBe('123456');
+    await second.close();
+  });
+
+  test('late gate during matchmaking wait throws ChessComGateError', async () => {
+    let reads = 0;
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      pollIntervalMs: 1,
+      startTimeoutMs: 200,
+      launcher: async () => ({
+        page: {
+          url: () => 'https://www.chess.com/play/online',
+          goto: async () => {},
+          readSnapshot: async () =>
+            makeSnap(
+              ++reads >= 3
+                ? { url: 'https://www.chess.com/play/online?__cf_chl_rt_tk=late' }
+                : { url: 'https://www.chess.com/play/online' },
+            ),
+          boardBox: async () => null,
+          clickAt: async () => {},
+          clickPromotion: async () => {},
+          clickRematch: async () => false,
+          isGameLive: async () => false,
+        },
+        close: async () => {},
+      }),
+    });
+
+    await expect(adapter.startMatch('blitz')).rejects.toBeInstanceOf(ChessComGateError);
+  });
+
+  test('isGameLive() === false prevents getState() from reporting turn === myColor', async () => {
+    let live = true;
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      pollIntervalMs: 1,
+      launcher: async () => ({
+        page: {
+          url: () => 'https://www.chess.com/game/live/77',
+          goto: async () => {},
+          readSnapshot: async () => makeSnap({ url: 'https://www.chess.com/game/live/77', orientation: 'white' }),
+          boardBox: async () => null,
+          clickAt: async () => {},
+          clickPromotion: async () => {},
+          clickRematch: async () => false,
+          isGameLive: async () => live,
+        },
+        close: async () => {},
+      }),
+    });
+
+    const initial = await adapter.startMatch('blitz');
+    expect(initial.turn).toBe('white');
+
+    live = false;
+    const pregame = await adapter.getState();
+    expect(pregame.status).toBe('ongoing');
+    expect(pregame.myColor).toBe('white');
+    expect(pregame.turn).toBe('black');
+    await adapter.close();
+  });
+
+  test('rematch waits for isGameLive() when present', async () => {
+    let liveChecks = 0;
+    let rematched = false;
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      pollIntervalMs: 1,
+      startTimeoutMs: 200,
+      launcher: async () => ({
+        page: {
+          url: () => 'https://www.chess.com/game/live/88',
+          goto: async () => {},
+          readSnapshot: async () =>
+            makeSnap({
+              url: 'https://www.chess.com/game/live/88',
+              orientation: 'white',
+              status: rematched ? 'ongoing' : 'checkmate',
+            }),
+          boardBox: async () => null,
+          clickAt: async () => {},
+          clickPromotion: async () => {},
+          clickRematch: async () => {
+            rematched = true;
+            return true;
+          },
+          isGameLive: async () => {
+            if (!rematched) return true;
+            return ++liveChecks >= 3;
+          },
+        },
+        close: async () => {},
+      }),
+    });
+
+    await adapter.startMatch('blitz');
+    const next = await adapter.rematch();
+    expect(next).not.toBeNull();
+    expect(liveChecks).toBe(3);
+    expect(next?.status).toBe('ongoing');
+    expect(next?.moves).toEqual([]);
+    await adapter.close();
+  });
 });
