@@ -97,6 +97,7 @@ export interface ChessComSnapshot {
   url: string;
   bodyText: string;
   hasCaptchaFrame: boolean;
+  captchaFrameUrl?: string;
   orientation: Color;
   sanMoves: string[];
   status: GameStatus;
@@ -267,7 +268,9 @@ const GATE_TEXT_RE = /(verify you are human|checking your browser|just a moment\
 const CAPTCHA_FRAME_RE = /(recaptcha|hcaptcha|turnstile|cf-challenge|captcha)/i;
 const SQUARE_RE = /^[a-h][1-8]$/;
 
-export function detectGate(snapshot: Pick<ChessComSnapshot, 'url' | 'bodyText' | 'hasCaptchaFrame'>): string | null {
+export function detectGate(
+  snapshot: Pick<ChessComSnapshot, 'url' | 'bodyText' | 'hasCaptchaFrame' | 'captchaFrameUrl'>,
+): string | null {
   if (CF_URL_RE.test(snapshot.url)) {
     return 'Cloudflare verification challenge';
   }
@@ -275,7 +278,9 @@ export function detectGate(snapshot: Pick<ChessComSnapshot, 'url' | 'bodyText' |
     return `redirected to ${snapshot.url}`;
   }
   if (snapshot.hasCaptchaFrame) {
-    return 'verification/CAPTCHA frame detected';
+    return snapshot.captchaFrameUrl
+      ? `verification/CAPTCHA frame detected (${snapshot.captchaFrameUrl})`
+      : 'verification/CAPTCHA frame detected';
   }
   if (GATE_TEXT_RE.test(snapshot.bodyText)) {
     return 'verification/anti-bot prompt detected';
@@ -481,7 +486,18 @@ async function defaultPlaywrightLauncher(
     },
     readSnapshot: async (): Promise<ChessComSnapshot> => {
       const url = pwPage.url();
-      const hasCaptchaFrame = pwPage.frames().some((f) => CAPTCHA_FRAME_RE.test(f.url()));
+      const captchaFrame = pwPage.frames().find((f) => CAPTCHA_FRAME_RE.test(f.url()));
+      let captchaFrameUrl: string | undefined;
+      if (captchaFrame) {
+        const raw = captchaFrame.url();
+        try {
+          const u = new URL(raw);
+          captchaFrameUrl = `${u.origin}${u.pathname}`;
+        } catch {
+          captchaFrameUrl = raw.slice(0, 120);
+        }
+      }
+      const hasCaptchaFrame = Boolean(captchaFrame);
       const dom = await pwPage.evaluate((sel) => {
         const bodyText = document.body?.innerText ?? '';
         const board = document.querySelector(sel.board);
@@ -502,6 +518,7 @@ async function defaultPlaywrightLauncher(
         url,
         bodyText: dom.bodyText,
         hasCaptchaFrame,
+        captchaFrameUrl,
         orientation: dom.orientation,
         sanMoves: dom.sanMoves,
         status: 'ongoing',
