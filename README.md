@@ -1,10 +1,10 @@
-# streamchat-plugin-chess
+﻿# streamchat-plugin-chess
 
 Community chess voting plugin consuming `streamchat-gateway` (`POST /v1/recordings`, `GET /v1/chats/stream?event=recording`, and `GET /v1/recordings/{id}`).
 
 - **Runtime:** TypeScript on Bun (`bun run`, `bun test`) + `chess.js` (`BSD-2-Clause`) + optional `playwright` (`Apache-2.0`).
 - **Primary adapter:** Lichess official Bot API (recommended, free, officially supports bot/community play).
-- **Opt-in adapter:** Chess.com headed Playwright adapter (`BOARD_ADAPTER=chesscom` + `CHESSCOM_ACK_TOS_RISK=true`). High ToS / Fair Play ban risk — see [CAVEATS.md](CAVEATS.md).
+- **Opt-in adapter:** Chess.com headed Playwright adapter (`BOARD_ADAPTER=chesscom` + `CHESSCOM_ACK_TOS_RISK=true`). High ToS / Fair Play ban risk â€” see [CAVEATS.md](CAVEATS.md).
 - **Scope:** Read-only MVP (no `POST /v1/admin/send` chat announcements yet).
 
 ## Quickstart
@@ -29,7 +29,11 @@ BOARD_ADAPTER=chesscom CHESSCOM_ACK_TOS_RISK=true bun start
 
 Or use a system browser channel (`CHESSCOM_BROWSER_CHANNEL=chrome` or `msedge`), a custom binary (`CHESSCOM_BROWSER_EXECUTABLE`), or opt-in automatic Chromium download (`CHESSCOM_AUTO_INSTALL_BROWSER=true`). When bundled Playwright Chromium is missing and neither an explicit override nor `CHESSCOM_AUTO_INSTALL_BROWSER=true` is configured, the adapter automatically falls back to system `chrome` then `msedge` channels (always headed).
 
-Run `bun run login:chesscom` first to log in or complete manual verification inside the persistent Chromium profile (`CHESSCOM_USER_DATA_DIR`, gitignored as `.chesscom-profile/`), then close the browser window before starting the plugin. If a login, verification, or CAPTCHA gate appears during play, the plugin aborts cleanly and asks you to run `bun run login:chesscom`.
+Run `bun run login:chesscom` first to log in or complete manual verification inside the persistent Chromium profile (`CHESSCOM_USER_DATA_DIR`, gitignored as `.chesscom-profile/`), then close the browser window before starting the plugin. If a login, verification, or CAPTCHA gate appears during play, the plugin aborts cleanly and asks you to run `bun run login:chesscom`. To start a game manually in the browser instead of auto-selecting a time control, set `CHESSCOM_MANUAL_START=true` and press Enter once the game is live.
+
+## Mock votes
+
+No real chat needed: run `bun run fake:gateway` in one terminal (listens on `GATEWAY_HTTP_URL` port, default 127.0.0.1:18080) and `bun start` in another. Type moves in the fake-gateway terminal while a vote window is open: `e2e4`, `!move e2e4`, or `alice:e2e4` (random `viewerN` otherwise). Or `curl -X POST localhost:18080/inject -d '{"text":"e2e4","user":"bob"}'`.
 
 ## Vote Rules
 
@@ -37,7 +41,7 @@ Run `bun run login:chesscom` first to log in or complete manual verification ins
 - Legal moves only: validated locally via `chess.js` against the live FEN (SAN and UCI accepted).
 - Deduplication: `(platform, user_id || username.toLowerCase())` per vote window, **latest valid vote wins**.
 - Tie-break: **earliest** surviving vote (timestamp, then arrival order).
-- Window duration: uniform random integer in `[VOTE_MIN_SECONDS, VOTE_MAX_SECONDS]` (default `3`–`10` seconds).
+- Window duration: uniform random integer in `[VOTE_MIN_SECONDS, VOTE_MAX_SECONDS]` (default `3`â€“`10` seconds).
 - Empty window (0 valid legal votes): retries with a new random window.
 - Match time control default: `blitz` (`bullet`, `blitz`, `rapid`).
 
@@ -65,6 +69,7 @@ See [`.env.example`](.env.example). Never commit secrets (`LICHESS_TOKEN`) or br
 | `CHESSCOM_BROWSER_EXECUTABLE` | _(empty)_ | Custom browser executable path (mutually exclusive with `CHESSCOM_BROWSER_CHANNEL`) |
 | `CHESSCOM_BROWSER_CHANNEL` | _(empty)_ | System browser channel, e.g. `chrome` or `msedge` (auto-falls back to `chrome` then `msedge` when unset and bundled Chromium is missing; mutually exclusive with `CHESSCOM_BROWSER_EXECUTABLE`) |
 | `CHESSCOM_AUTO_INSTALL_BROWSER` | `false` | Opt-in: run `bun x playwright install chromium` once on missing Playwright Chromium |
+| `CHESSCOM_MANUAL_START` | `false` | Opt-in: skip auto time-control selection and wait for Enter after manually starting a game |
 | `PLUGIN_CONTROL_HOST` | `127.0.0.1` | Loopback bind host (`127.0.0.1`, `localhost`, or `::1` only) |
 | `PLUGIN_CONTROL_PORT` | _(disabled)_ | Opt-in HTTP control port (`CONTROL_PORT` fallback) |
 | `PLUGIN_CONTROL_TOKEN` | _(empty)_ | Optional Bearer token for `/config` endpoints |
@@ -73,8 +78,8 @@ See [`.env.example`](.env.example). Never commit secrets (`LICHESS_TOKEN`) or br
 
 Set `PLUGIN_CONTROL_PORT` (or `CONTROL_PORT`) to enable the loopback HTTP control server and keep the plugin process alive across matches for runtime adapter switching:
 
-- `GET /config` — returns `{ boardAdapter, chesscomAckTosRisk, phase, previewUrl?, switching }` (never returns secrets).
-- `POST /config` — accepts `{ "boardAdapter": "lichess" | "chesscom", "chesscomAckTosRisk"?: boolean }`, closes the active adapter before starting the next one, rejects secret fields (`lichessToken` / `controlToken` -> `400`), and requires `chesscomAckTosRisk: true` before switching to `chesscom`.
+- `GET /config` â€” returns `{ boardAdapter, chesscomAckTosRisk, phase, previewUrl?, switching }` (never returns secrets).
+- `POST /config` â€” accepts `{ "boardAdapter": "lichess" | "chesscom", "chesscomAckTosRisk"?: boolean }`, closes the active adapter before starting the next one, rejects secret fields (`lichessToken` / `controlToken` -> `400`), and requires `chesscomAckTosRisk: true` before switching to `chesscom`.
 - When `PLUGIN_CONTROL_TOKEN` is set, requests must send `Authorization: Bearer <token>`.
 
 ## Required Gateway Config
@@ -87,3 +92,6 @@ If `hub.publish_filter` is configured on `streamchat-gateway`, it **must** allow
 bun test
 bunx tsc --noEmit
 ```
+
+Chess.com lifecycle (turn guard, promotion default, rematch/new-game fallback) is specified in `openspec/changes/chesscom-cleanroom-play`; selectors are LIVE-CHECK until confirmed by a human on live chess.com.
+

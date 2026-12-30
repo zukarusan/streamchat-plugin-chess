@@ -1,13 +1,18 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, test } from 'bun:test';
 import type { BrowserContext } from 'playwright';
 import {
   CHESSCOM_TOS_ERROR,
   ChessComAdapter,
+  ChessComGameStartTimeoutError,
   ChessComUnsupportedError,
   FALLBACK_BROWSER_CHANNELS,
+  LIVE_GAME_URL_RE,
   buildLaunchOptions,
+  buildStateFromSanMoves,
   isMissingBrowserError,
   isMissingChannelError,
+  mapGameOver,
+  resetProfileLocks,
   launchPersistentChessComContext,
   squareToCoords,
   type ChessComLaunchOptions,
@@ -29,11 +34,15 @@ function makeSnap(overrides: Partial<ChessComSnapshot> = {}): ChessComSnapshot {
   };
 }
 
+afterEach(resetProfileLocks);
+
 describe('ChessComAdapter safety gates', () => {
   test('requires explicit CHESSCOM_ACK_TOS_RISK=true', () => {
     expect(() => new ChessComAdapter({ ackTosRisk: false })).toThrow(ChessComUnsupportedError);
     expect(() => new ChessComAdapter({ ackTosRisk: false })).toThrow(CHESSCOM_TOS_ERROR);
   });
+
+
 });
 
 describe('squareToCoords', () => {
@@ -51,6 +60,23 @@ describe('squareToCoords', () => {
     expect(squareToCoords('e7', box, 'black')).toEqual({ x: 450, y: 850 });
     expect(squareToCoords('e5', box, 'black')).toEqual({ x: 450, y: 650 });
     expect(squareToCoords('h8', box, 'black')).toEqual({ x: 150, y: 950 });
+  });
+});
+
+describe('buildStateFromSanMoves', () => {
+  test('includes failing index, move, and sanMoves list on invalid move', () => {
+    const sanMoves = ['Nf3', 'd4', 'd6'];
+    let caught: unknown;
+    try {
+      buildStateFromSanMoves('123', 'white', sanMoves, 'ongoing');
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    const msg = (caught as Error).message;
+    expect(msg).toContain('"d4"');
+    expect(msg).toContain('index 1');
+    expect(msg).toContain(JSON.stringify(sanMoves));
   });
 });
 
@@ -94,14 +120,14 @@ describe('ChessComAdapter gameplay', () => {
     await adapter.close();
   });
 
-  test('clicks promotion piece for promotion UCI move on black orientation', async () => {
+  test('clicks promotion piece for promotion UCI move on white orientation', async () => {
     const clicks: Array<{ x: number; y: number }> = [];
     const promotions: string[] = [];
     const prePromo = ['b4', 'a5', 'b5', 'a4', 'b6', 'h5', 'bxc7', 'h4', 'cxd8=Q+'];
     const snaps = [
-      makeSnap({ orientation: 'black', sanMoves: prePromo.slice(0, 8) }),
-      makeSnap({ orientation: 'black', sanMoves: prePromo.slice(0, 8) }),
-      makeSnap({ orientation: 'black', sanMoves: prePromo }),
+      makeSnap({ orientation: 'white', sanMoves: prePromo.slice(0, 8) }),
+      makeSnap({ orientation: 'white', sanMoves: prePromo.slice(0, 8) }),
+      makeSnap({ orientation: 'white', sanMoves: prePromo }),
     ];
     let idx = 0;
 
@@ -130,8 +156,8 @@ describe('ChessComAdapter gameplay', () => {
     const after = await adapter.submitMove('c7d8q');
     expect(promotions).toEqual(['q']);
     expect(clicks).toEqual([
-      { x: 550, y: 650 }, // c7 on flipped board
-      { x: 450, y: 750 }, // d8 on flipped board
+      { x: 250, y: 150 }, // c7
+      { x: 350, y: 50 }, // d8
     ]);
     expect(after.lastMoveUci).toBe('c7d8q');
     await adapter.close();
@@ -850,5 +876,388 @@ describe('launchPersistentChessComContext & login:chesscom helper', () => {
     ac.abort();
     await promise;
     expect(mock.isClosed()).toBe(true);
+  });
+});
+
+
+describe('mapGameOver', () => {
+  test('maps result text', () => {
+    expect(mapGameOver('White won by checkmate')).toEqual({ status: 'checkmate', winner: 'white' });
+    expect(mapGameOver('Black won by resignation')).toEqual({ status: 'resign', winner: 'black' });
+    expect(mapGameOver('White won on time')).toEqual({ status: 'timeout', winner: 'white' });
+    expect(mapGameOver('Draw by repetition').status).toBe('draw');
+    expect(mapGameOver('Game aborted').status).toBe('aborted');
+    expect(mapGameOver('???').status).toBe('aborted');
+  });
+});
+
+test('no Math.random in adapter click path', async () => {
+  const src = await Bun.file(new URL('../src/adapters/chesscom.ts', import.meta.url)).text();
+  expect(src.includes('Math.' + 'random')).toBe(false);
+});
+
+
+describe('ChessComAdapter lifecycle guards', () => {
+  const mk = (snaps: ChessComSnapshot[], extra: Record<string, unknown> = {}, clicks: number[] = []) => {
+    let i = 0;
+    return new ChessComAdapter({
+      ackTosRisk: true,
+      pollIntervalMs: 1,
+      confirmAttempts: 2,
+      launcher: async () => ({
+        page: {
+          url: () => 'https://www.chess.com/game/live/1',
+          goto: async () => {},
+          readSnapshot: async () => snaps[Math.min(i++, snaps.length - 1)]!,
+          boardBox: async () => ({ x: 0, y: 0, width: 800, height: 800 }),
+          clickAt: async () => {
+            clicks.push(1);
+          },
+          clickPromotion: async () => {},
+          clickRematch: async () => false,
+          ...extra,
+        } as never,
+        close: async () => {},
+      }),
+    });
+  };
+
+  test('rejects move when not our turn', async () => {
+    const a = mk([makeSnap({ orientation: 'black' })]);
+    await a.startMatch('blitz');
+    await expect(a.submitMove('e2e4')).rejects.toThrow('Not our turn');
+    await a.close();
+  });
+
+  test('reports move-not-applied and retries once after Escape', async () => {
+    let esc = 0;
+    const clicks: number[] = [];
+    const a = mk([makeSnap()], { pressEscape: async () => void esc++ }, clicks);
+    await a.startMatch('blitz');
+    await expect(a.submitMove('e2e4')).rejects.toThrow('move not applied');
+    expect(esc).toBe(1);
+    expect(clicks.length).toBe(4);
+    await a.close();
+  });
+
+  test('rematch returns null when declined or absent; second adapter on same profile fails', async () => {
+    const a = mk([makeSnap({ status: 'checkmate' })]);
+    await a.startMatch('blitz');
+    expect(await a.rematch()).toBeNull();
+    await expect(mk([makeSnap()]).startMatch('blitz')).rejects.toThrow('already in use');
+    await a.close();
+  });
+
+  test('missing time-control selector throws unsupported', async () => {
+    const a = mk([makeSnap()], { selectTimeControl: async () => false });
+    await expect(a.startMatch('rapid')).rejects.toThrow(ChessComUnsupportedError);
+    await a.close();
+  });
+
+  test('selector failure dumps diagnostics and names dir in error', async () => {
+    let dumped = '';
+    const a = mk([makeSnap()], {
+      selectTimeControl: async () => false,
+      dumpDiagnostics: async (d: string) => { dumped = d; },
+    });
+    await expect(a.startMatch('blitz')).rejects.toThrow('.chesscom-debug');
+    expect(dumped).toContain('.chesscom-debug');
+    await a.close();
+  });
+});
+
+test('submitMove waits boundedly for board then throws ChessComBoardError', async () => {
+  let calls = 0;
+  const a = new ChessComAdapter({
+    ackTosRisk: true, pollIntervalMs: 1, confirmAttempts: 3,
+    launcher: async () => ({
+      page: {
+        url: () => 'https://www.chess.com/game/live/1', goto: async () => {},
+        readSnapshot: async () => makeSnap(),
+        boardBox: async () => { calls++; return null; },
+        clickAt: async () => {}, clickPromotion: async () => {}, clickRematch: async () => false,
+      } as never,
+      close: async () => {},
+    }),
+  });
+  await a.startMatch('blitz');
+  await expect(a.submitMove('e2e4')).rejects.toThrow('board not found');
+  expect(calls).toBe(3);
+  await a.close();
+});
+
+describe('ChessComAdapter matchmaking live-game wait', () => {
+  test('startMatch waits until isGameLive() flips true before returning', async () => {
+    let liveChecks = 0;
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => {
+      logs.push(args.map(String).join(' '));
+    };
+    try {
+      const adapter = new ChessComAdapter({
+        ackTosRisk: true,
+        pollIntervalMs: 1,
+        startTimeoutMs: 200,
+        launcher: async () => ({
+          page: {
+            url: () => 'https://www.chess.com/game/live/42',
+            goto: async () => {},
+            readSnapshot: async () => makeSnap({ url: 'https://www.chess.com/game/live/42', orientation: 'white' }),
+            boardBox: async () => ({ x: 0, y: 0, width: 800, height: 800 }),
+            clickAt: async () => {},
+            clickPromotion: async () => {},
+            clickRematch: async () => false,
+            selectTimeControl: async () => true,
+            isGameLive: async () => ++liveChecks >= 3,
+          },
+          close: async () => {},
+        }),
+      });
+
+      const state = await adapter.startMatch('blitz');
+      expect(liveChecks).toBe(3);
+      expect(state.status).toBe('ongoing');
+      expect(state.turn).toBe('white');
+      expect(logs).toContain('[chess] matchmaking...');
+      await adapter.close();
+    } finally {
+      console.log = origLog;
+    }
+  });
+
+  test('startMatch throws ChessComGameStartTimeoutError on timeout, dumps diagnostics, and releases profile lock', async () => {
+    let closed = false;
+    let dumped = '';
+    const launcher: ChessComLauncher = async () => ({
+      page: {
+        url: () => 'https://www.chess.com/play/online',
+        goto: async () => {},
+        readSnapshot: async () => makeSnap({ url: 'https://www.chess.com/play/online' }),
+        boardBox: async () => null,
+        clickAt: async () => {},
+        clickPromotion: async () => {},
+        clickRematch: async () => false,
+        isGameLive: async () => false,
+        dumpDiagnostics: async (dir: string) => {
+          dumped = dir;
+        },
+      },
+      close: async () => {
+        closed = true;
+      },
+    });
+
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      userDataDir: '.timeout-profile',
+      pollIntervalMs: 5,
+      startTimeoutMs: 15,
+      launcher,
+    });
+    let caught: unknown;
+    try {
+      await adapter.startMatch('blitz');
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(ChessComGameStartTimeoutError);
+    expect((caught as Error).message).toContain('https://www.chess.com/play/online');
+    expect((caught as Error).message).toContain('.chesscom-debug');
+    expect(dumped).toContain('.chesscom-debug');
+    expect(closed).toBe(true);
+
+    // Profile lock must be released so a second adapter can start on the same profile.
+    const second = new ChessComAdapter({
+      ackTosRisk: true,
+      userDataDir: '.timeout-profile',
+      launcher: async () => makeOkContext(),
+    });
+    const state = await second.startMatch('blitz');
+    expect(state.gameId).toBe('123456');
+    await second.close();
+  });
+
+  test('LIVE_GAME_URL_RE matches live game URLs and rejects lobby', () => {
+    expect(LIVE_GAME_URL_RE.test('https://www.chess.com/game/live/123456789')).toBe(true);
+    expect(LIVE_GAME_URL_RE.test('https://www.chess.com/game/123456789')).toBe(true);
+    expect(LIVE_GAME_URL_RE.test('https://www.chess.com/play/online')).toBe(false);
+    expect(new ChessComGameStartTimeoutError(5000).message).toBe(
+      'Chess.com game did not start within 5000ms (matchmaking timeout)',
+    );
+  });
+
+  test('isGameLive() === false prevents getState() from reporting turn === myColor', async () => {
+    let live = true;
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      pollIntervalMs: 1,
+      launcher: async () => ({
+        page: {
+          url: () => 'https://www.chess.com/game/live/77',
+          goto: async () => {},
+          readSnapshot: async () => makeSnap({ url: 'https://www.chess.com/game/live/77', orientation: 'white' }),
+          boardBox: async () => null,
+          clickAt: async () => {},
+          clickPromotion: async () => {},
+          clickRematch: async () => false,
+          isGameLive: async () => live,
+        },
+        close: async () => {},
+      }),
+    });
+
+    const initial = await adapter.startMatch('blitz');
+    expect(initial.turn).toBe('white');
+
+    live = false;
+    const pregame = await adapter.getState();
+    expect(pregame.status).toBe('ongoing');
+    expect(pregame.myColor).toBe('white');
+    expect(pregame.turn).toBe('black');
+    await adapter.close();
+  });
+
+  test('rematch waits for isGameLive() when present', async () => {
+    let liveChecks = 0;
+    let rematched = false;
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      pollIntervalMs: 1,
+      startTimeoutMs: 200,
+      launcher: async () => ({
+        page: {
+          url: () => 'https://www.chess.com/game/live/88',
+          goto: async () => {},
+          readSnapshot: async () =>
+            makeSnap({
+              url: 'https://www.chess.com/game/live/88',
+              orientation: 'white',
+              status: rematched ? 'ongoing' : 'checkmate',
+            }),
+          boardBox: async () => null,
+          clickAt: async () => {},
+          clickPromotion: async () => {},
+          clickRematch: async () => {
+            rematched = true;
+            return true;
+          },
+          isGameLive: async () => {
+            if (!rematched) return true;
+            return ++liveChecks >= 3;
+          },
+        },
+        close: async () => {},
+      }),
+    });
+
+    await adapter.startMatch('blitz');
+    const next = await adapter.rematch();
+    expect(next).not.toBeNull();
+    expect(liveChecks).toBe(3);
+    expect(next?.status).toBe('ongoing');
+    expect(next?.moves).toEqual([]);
+    await adapter.close();
+  });
+});
+
+describe('ChessComAdapter manualStart', () => {
+  test('skips selectTimeControl, awaits waitForManualReady, and returns state when live and ungated', async () => {
+    let gotoUrl = '';
+    let selectCalls = 0;
+    let readyCalls = 0;
+    let liveChecks = 0;
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      manualStart: true,
+      waitForManualReady: async () => {
+        readyCalls += 1;
+      },
+      launcher: async () => ({
+        page: {
+          url: () => 'https://www.chess.com/game/live/101',
+          goto: async (url) => {
+            gotoUrl = url;
+          },
+          readSnapshot: async () => makeSnap({ url: 'https://www.chess.com/game/live/101' }),
+          boardBox: async () => null,
+          clickAt: async () => {},
+          clickPromotion: async () => {},
+          clickRematch: async () => false,
+          selectTimeControl: async () => {
+            selectCalls += 1;
+            return true;
+          },
+          isGameLive: async () => {
+            liveChecks += 1;
+            return true;
+          },
+        },
+        close: async () => {},
+      }),
+    });
+
+    const state = await adapter.startMatch('blitz');
+    expect(gotoUrl).toBe('https://www.chess.com/play/online');
+    expect(selectCalls).toBe(0);
+    expect(readyCalls).toBe(1);
+    expect(liveChecks).toBe(1);
+    expect(state.gameId).toBe('101');
+    expect(state.status).toBe('ongoing');
+    await adapter.close();
+  });
+
+
+  test('throws ChessComGameStartTimeoutError and releases profile lock when not live after manual ready signal', async () => {
+    let closed = false;
+    const launcher: ChessComLauncher = async () => ({
+      page: {
+        url: () => 'https://www.chess.com/play/online',
+        goto: async () => {},
+        readSnapshot: async () => makeSnap({ url: 'https://www.chess.com/play/online' }),
+        boardBox: async () => null,
+        clickAt: async () => {},
+        clickPromotion: async () => {},
+        clickRematch: async () => false,
+        isGameLive: async () => false,
+      },
+      close: async () => {
+        closed = true;
+      },
+    });
+
+    const adapter1 = new ChessComAdapter({
+      ackTosRisk: true,
+      userDataDir: 'manual-start-lock-test',
+      manualStart: true,
+      waitForManualReady: async () => {},
+      launcher,
+    });
+    await expect(adapter1.startMatch('blitz')).rejects.toBeInstanceOf(ChessComGameStartTimeoutError);
+    expect(closed).toBe(true);
+
+    // Profile lock must be released so a second adapter can acquire the same userDataDir.
+    const adapter2 = new ChessComAdapter({
+      ackTosRisk: true,
+      userDataDir: 'manual-start-lock-test',
+      manualStart: true,
+      waitForManualReady: async () => {},
+      launcher: async () => ({
+        page: {
+          url: () => 'https://www.chess.com/game/live/202',
+          goto: async () => {},
+          readSnapshot: async () => makeSnap({ url: 'https://www.chess.com/game/live/202' }),
+          boardBox: async () => null,
+          clickAt: async () => {},
+          clickPromotion: async () => {},
+          clickRematch: async () => false,
+          isGameLive: async () => true,
+        },
+        close: async () => {},
+      }),
+    });
+    const state = await adapter2.startMatch('blitz');
+    expect(state.gameId).toBe('202');
+    await adapter2.close();
   });
 });

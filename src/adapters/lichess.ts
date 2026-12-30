@@ -2,13 +2,39 @@ import { Chess } from 'chess.js';
 import type { FetchFn } from '../gateway.ts';
 import type { BoardAdapter, Color, GameState, GameStatus, TimeControl } from './types.ts';
 
+export class LichessNotYourTurnError extends Error {
+  constructor(uci: string, gameId: string) {
+    super(`Not our turn in Lichess game ${gameId}; refusing to play "${uci}"`);
+    this.name = 'LichessNotYourTurnError';
+  }
+}
+
+export class LichessMoveNotAppliedError extends Error {
+  constructor(uci: string, gameId: string, timeoutMs: number) {
+    super(`Lichess move "${uci}" in game ${gameId} was not confirmed within ${timeoutMs}ms`);
+    this.name = 'LichessMoveNotAppliedError';
+  }
+}
+
+export class LichessGameStartTimeoutError extends Error {
+  constructor(timeoutMs: number, detail = '') {
+    super(`Lichess game did not start within ${timeoutMs}ms${detail ? ` (${detail})` : ''}`);
+    this.name = 'LichessGameStartTimeoutError';
+  }
+}
+
 export interface LichessAdapterOptions {
   token: string;
   apiUrl?: string;
   opponent?: string;
   rematch?: boolean;
+  confirmTimeoutMs?: number;
+  rematchTimeoutMs?: number;
   fetchFn?: FetchFn;
 }
+
+const DEFAULT_CONFIRM_TIMEOUT_MS = 10_000;
+const DEFAULT_REMATCH_TIMEOUT_MS = 30_000;
 
 const CLOCK_BY_CONTROL: Record<TimeControl, { limit: number; increment: number }> = {
   bullet: { limit: 60, increment: 0 },
@@ -30,11 +56,18 @@ export function mapLichessStatus(status: string): GameStatus {
     case 'timeout':
     case 'outoftime':
       return 'timeout';
+    case 'draw':
+    case 'stalemate':
+    case 'insufficient':
+    case 'repetition':
+    case 'fiftyMove':
+    case 'agreement':
+    case 'unknownFinish':
+      return 'draw';
     case 'aborted':
     case 'noStart':
-      return 'aborted';
     default:
-      return 'draw';
+      return 'aborted';
   }
 }
 
@@ -137,6 +170,8 @@ export class LichessBotAdapter implements BoardAdapter {
   private readonly apiUrl: string;
   private readonly configuredOpponent: string;
   private readonly rematchEnabled: boolean;
+  private readonly confirmTimeoutMs: number;
+  private readonly rematchTimeoutMs: number;
   private readonly fetchFn: FetchFn;
 
   private botId = '';
@@ -148,6 +183,7 @@ export class LichessBotAdapter implements BoardAdapter {
   private state: GameState | null = null;
   private version = 0;
 
+  private eventAbort: AbortController | null = null;
   private gameAbort: AbortController | null = null;
   private gameStreamTask: Promise<void> | null = null;
   private waiters: Array<{ afterVersion: number; resolve: (s: GameState) => void; reject: (e: unknown) => void }> = [];
@@ -161,6 +197,8 @@ export class LichessBotAdapter implements BoardAdapter {
     this.apiUrl = (opts.apiUrl || 'https://lichess.org').replace(/\/+$/, '');
     this.configuredOpponent = (opts.opponent || '').trim();
     this.rematchEnabled = opts.rematch ?? false;
+    this.confirmTimeoutMs = opts.confirmTimeoutMs ?? DEFAULT_CONFIRM_TIMEOUT_MS;
+    this.rematchTimeoutMs = opts.rematchTimeoutMs ?? DEFAULT_REMATCH_TIMEOUT_MS;
     this.fetchFn = opts.fetchFn ?? fetch;
   }
 
@@ -188,7 +226,7 @@ export class LichessBotAdapter implements BoardAdapter {
     return this.botId;
   }
 
-  private async challenge(opponent: string, timeControl: TimeControl, signal?: AbortSignal): Promise<void> {
+  private async challenge(opponent: string, timeControl: TimeControl, signal?: AbortSignal): Promise<string | undefined> {
     const clock = CLOCK_BY_CONTROL[timeControl];
     const body = new URLSearchParams({
       rated: 'false',
@@ -205,6 +243,12 @@ export class LichessBotAdapter implements BoardAdapter {
     if (!res.ok) {
       throw new Error(`Lichess challenge to "${opponent}" failed (${res.status})`);
     }
+    try {
+      const payload = (await res.json()) as { id?: string; challenge?: { id?: string } };
+      return payload.challenge?.id || payload.id;
+    } catch {
+      return undefined;
+    }
   }
 
   private async acceptChallenge(challengeId: string, signal?: AbortSignal): Promise<void> {
@@ -218,7 +262,10 @@ export class LichessBotAdapter implements BoardAdapter {
     }
   }
 
-  private async waitForGameStart(signal?: AbortSignal): Promise<string> {
+  private async waitForGameStart(
+    signal?: AbortSignal,
+    declineTarget?: { opponent: string; getChallengeId: () => string | undefined },
+  ): Promise<string | null> {
     const res = await this.fetchFn(`${this.apiUrl}/api/stream/event`, {
       headers: this.headers({ Accept: 'application/x-ndjson' }),
       signal,
@@ -228,6 +275,7 @@ export class LichessBotAdapter implements BoardAdapter {
     }
 
     let foundGameId = '';
+    let declined = false;
     await readNdjsonStream(
       res.body,
       async (obj) => {
@@ -243,13 +291,30 @@ export class LichessBotAdapter implements BoardAdapter {
           if (ch?.id && (!ch.variant?.key || ch.variant.key === 'standard')) {
             await this.acceptChallenge(ch.id, signal);
           }
+        } else if (obj.type === 'challengeDeclined' && declineTarget) {
+          const ch = obj.challenge as { id?: string; destUser?: { id?: string; name?: string } } | undefined;
+          const destId = (ch?.destUser?.id || ch?.destUser?.name || '').toLowerCase();
+          const challengeId = declineTarget.getChallengeId();
+          const idMatches = Boolean(challengeId && ch?.id === challengeId);
+          const oppMatches = Boolean(declineTarget.opponent && destId === declineTarget.opponent.toLowerCase());
+          const noDetails = !ch?.id && !destId;
+          if (idMatches || oppMatches || noDetails) {
+            declined = true;
+            return true;
+          }
         }
         return false;
       },
       signal,
     );
 
+    if (declined) {
+      return null;
+    }
     if (!foundGameId) {
+      if (signal?.aborted) {
+        throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+      }
       throw new Error('Lichess event stream ended before gameStart');
     }
     return foundGameId;
@@ -310,7 +375,15 @@ export class LichessBotAdapter implements BoardAdapter {
                 const black = obj.black as { id?: string } | undefined;
                 const whiteId = (white?.id || '').toLowerCase();
                 const blackId = (black?.id || '').toLowerCase();
-                this.myColor = blackId === this.botId ? 'black' : 'white';
+                if (whiteId === this.botId) {
+                  this.myColor = 'white';
+                } else if (blackId === this.botId) {
+                  this.myColor = 'black';
+                } else {
+                  throw new Error(
+                    `Lichess game ${gameId} does not include bot "${this.botId}" (white="${whiteId}", black="${blackId}")`,
+                  );
+                }
                 this.lastOpponent = this.myColor === 'white' ? blackId : whiteId;
                 this.initialFen = typeof obj.initialFen === 'string' ? obj.initialFen : START_FEN;
 
@@ -399,14 +472,19 @@ export class LichessBotAdapter implements BoardAdapter {
   private async awaitGameStartAround(
     action: () => Promise<void>,
     signal?: AbortSignal,
-  ): Promise<string> {
+    declineTarget?: { opponent: string; getChallengeId: () => string | undefined },
+  ): Promise<string | null> {
     const { controller, cleanup } = linkAbort(signal);
-    const startPromise = this.waitForGameStart(controller.signal);
+    this.eventAbort = controller;
+    const startPromise = this.waitForGameStart(controller.signal, declineTarget);
     startPromise.catch(() => {});
     try {
       await action();
       return await startPromise;
     } finally {
+      if (this.eventAbort === controller) {
+        this.eventAbort = null;
+      }
       controller.abort();
       cleanup();
     }
@@ -422,6 +500,9 @@ export class LichessBotAdapter implements BoardAdapter {
         await this.challenge(this.configuredOpponent, timeControl, signal);
       }
     }, signal);
+    if (!gameId) {
+      throw new Error('Lichess event stream ended before gameStart');
+    }
     return this.startGameStream(gameId, signal);
   }
 
@@ -464,9 +545,31 @@ export class LichessBotAdapter implements BoardAdapter {
     if (!this.gameId || !this.state) {
       throw new Error('No active Lichess game');
     }
-    const prevVersion = this.version;
+    if (this.state.status !== 'ongoing') {
+      throw new Error(`Lichess game ${this.gameId} is not ongoing (status="${this.state.status}")`);
+    }
+    if (this.state.turn !== this.state.myColor) {
+      throw new LichessNotYourTurnError(uci, this.gameId);
+    }
+
+    const from = uci.slice(0, 2);
+    const to = uci.slice(2, 4);
+    const promotion = uci.length > 4 ? uci[4] : undefined;
+    const chess = new Chess(this.state.fen);
+    let moved = null;
+    try {
+      moved = uci.length >= 4 && uci.length <= 5 ? chess.move({ from, to, promotion }) : null;
+    } catch {
+      moved = null;
+    }
+    if (!moved) {
+      throw new Error(`Illegal move "${uci}" in Lichess game ${this.gameId}`);
+    }
+
+    const gameId = this.gameId;
+    const prevCount = this.state.moves.length;
     const res = await this.fetchFn(
-      `${this.apiUrl}/api/bot/game/${encodeURIComponent(this.gameId)}/move/${encodeURIComponent(uci)}`,
+      `${this.apiUrl}/api/bot/game/${encodeURIComponent(gameId)}/move/${encodeURIComponent(uci)}`,
       {
         method: 'POST',
         headers: this.headers(),
@@ -476,10 +579,33 @@ export class LichessBotAdapter implements BoardAdapter {
     if (!res.ok) {
       throw new Error(`Lichess submit move "${uci}" failed (${res.status})`);
     }
-    if (this.version > prevVersion && this.state) {
+
+    if (this.state.moves.length > prevCount || this.state.status !== 'ongoing') {
       return this.state;
     }
-    return this.waitForUpdate(signal);
+
+    const deadline = Date.now() + this.confirmTimeoutMs;
+    while (this.state.moves.length <= prevCount && this.state.status === 'ongoing') {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new LichessMoveNotAppliedError(uci, gameId, this.confirmTimeoutMs);
+      }
+      const { controller, cleanup } = linkAbort(signal);
+      const timer = setTimeout(
+        () => controller.abort(new LichessMoveNotAppliedError(uci, gameId, this.confirmTimeoutMs)),
+        remaining,
+      );
+      try {
+        const next = await this.waitForUpdate(controller.signal);
+        if (next.moves.length > prevCount || next.status !== 'ongoing') {
+          return next;
+        }
+      } finally {
+        clearTimeout(timer);
+        cleanup();
+      }
+    }
+    return this.state;
   }
 
   async rematch(signal?: AbortSignal): Promise<GameState | null> {
@@ -487,11 +613,34 @@ export class LichessBotAdapter implements BoardAdapter {
       return null;
     }
     await this.ensureBotId(signal);
-    const gameId = await this.awaitGameStartAround(
-      () => this.challenge(this.lastOpponent, this.lastTimeControl, signal),
-      signal,
+
+    let challengeId: string | undefined;
+    const { controller, cleanup } = linkAbort(signal);
+    const timer = setTimeout(
+      () => controller.abort(new LichessGameStartTimeoutError(this.rematchTimeoutMs, 'rematch')),
+      this.rematchTimeoutMs,
     );
-    return this.startGameStream(gameId, signal);
+    try {
+      const gameId = await this.awaitGameStartAround(
+        async () => {
+          challengeId = await this.challenge(this.lastOpponent, this.lastTimeControl, controller.signal);
+        },
+        controller.signal,
+        { opponent: this.lastOpponent, getChallengeId: () => challengeId },
+      );
+      if (!gameId) {
+        return null;
+      }
+      return this.startGameStream(gameId, signal);
+    } catch (err) {
+      if (err instanceof LichessGameStartTimeoutError) {
+        return null;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      cleanup();
+    }
   }
 
   previewUrl(): string {
@@ -499,6 +648,8 @@ export class LichessBotAdapter implements BoardAdapter {
   }
 
   async close(): Promise<void> {
+    this.eventAbort?.abort();
+    this.eventAbort = null;
     this.gameAbort?.abort();
     await this.gameStreamTask?.catch(() => {});
     this.gameStreamTask = null;
