@@ -50,7 +50,19 @@ export function tallyVotes(messages: ChatMessage[], fen: string, prefix = '!move
   const chess = new Chess(fen);
   const legal = chess.moves({ verbose: true });
   const bySan = new Map<string, { uci: string; san: string }>();
+  const bySanLower = new Map<string, { uci: string; san: string } | null>();
   const byUci = new Map<string, { uci: string; san: string }>();
+
+  const registerLower = (key: string, entry: { uci: string; san: string }) => {
+    if (!bySanLower.has(key)) {
+      bySanLower.set(key, entry);
+      return;
+    }
+    const existing = bySanLower.get(key);
+    if (existing && existing.uci !== entry.uci) {
+      bySanLower.set(key, null);
+    }
+  };
 
   for (const m of legal) {
     const uci = `${m.from}${m.to}${m.promotion ?? ''}`;
@@ -58,6 +70,8 @@ export function tallyVotes(messages: ChatMessage[], fen: string, prefix = '!move
     bySan.set(m.san, entry);
     const bare = m.san.replace(/[+#]$/, '');
     if (!bySan.has(bare)) bySan.set(bare, entry);
+    registerLower(m.san.toLowerCase(), entry);
+    registerLower(bare.toLowerCase(), entry);
     byUci.set(uci, entry);
   }
 
@@ -69,7 +83,10 @@ export function tallyVotes(messages: ChatMessage[], fen: string, prefix = '!move
     const token = parseMoveCommand(msg.text, prefix);
     if (!token) continue;
 
-    const resolved = bySan.get(token) ?? (UCI_RE.test(token) ? byUci.get(token.toLowerCase()) : undefined);
+    const resolved =
+      bySan.get(token) ??
+      bySanLower.get(token.toLowerCase()) ??
+      (UCI_RE.test(token) ? byUci.get(token.toLowerCase()) : undefined);
     if (!resolved) continue;
 
     const userKey = msg.user_id?.trim() || msg.username.trim().toLowerCase();

@@ -107,4 +107,52 @@ describe('tallyVotes', () => {
     const res = tallyVotes([msg({ username: 'a', text: 'gg' })], START_FEN);
     expect(res).toEqual({ winner: null, counts: {}, validVotes: 0 });
   });
+
+  test('accepts unambiguous case-insensitive SAN (pieces, castling, check-stripped)', () => {
+    const fen = '4k3/8/8/8/8/8/PPP2PPP/RNBQK2R w KQ - 0 1';
+    const res = tallyVotes(
+      [
+        msg({ username: 'u1', text: '!move nc3' }),
+        msg({ username: 'u2', text: '!move qd4' }),
+        msg({ username: 'u3', text: '!move o-o' }),
+        msg({ username: 'u4', text: '!move O-O' }),
+        msg({ username: 'u5', text: '!move qh5+' }),
+        msg({ username: 'u6', text: '!move qh5' }),
+      ],
+      fen,
+    );
+
+    expect(res.validVotes).toBe(6);
+    expect(res.counts).toEqual({ b1c3: 1, d1d4: 1, e1g1: 2, d1h5: 2 });
+    expect(res.winner).toEqual({ uci: 'e1g1', san: 'O-O', count: 2 });
+  });
+
+  test('preserves exact-case SAN precedence when pawn bxc3 and bishop Bxc3 are both legal', () => {
+    const fen = '4k3/8/8/B7/8/2n5/1P6/4K3 w - - 0 1';
+    const res = tallyVotes(
+      [
+        msg({ username: 'u1', text: '!move bxc3' }),
+        msg({ username: 'u2', text: '!move Bxc3' }),
+        msg({ username: 'u3', text: '!move Bxc3' }),
+      ],
+      fen,
+    );
+
+    expect(res.validVotes).toBe(3);
+    expect(res.counts).toEqual({ b2c3: 1, a5c3: 2 });
+    expect(res.winner).toEqual({ uci: 'a5c3', san: 'Bxc3', count: 2 });
+  });
+
+  test('rejects ambiguous mixed-case SAN collisions instead of guessing', () => {
+    const fen = '4k3/8/8/B7/8/2n5/1P6/4K3 w - - 0 1';
+    const res = tallyVotes(
+      [
+        msg({ username: 'u1', text: '!move BXC3' }),
+        msg({ username: 'u2', text: '!move bXc3' }),
+      ],
+      fen,
+    );
+
+    expect(res).toEqual({ winner: null, counts: {}, validVotes: 0 });
+  });
 });
