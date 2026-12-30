@@ -1,0 +1,160 @@
+import { describe, expect, test } from 'bun:test';
+import { GatewayClient, parseRecordingEvent, type ChatMessage, type FetchFn } from '../src/gateway.ts';
+
+function sseStream(chunks: string[]): ReadableStream<Uint8Array> {
+  const enc = new TextEncoder();
+  return new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(enc.encode(chunk));
+      }
+      controller.close();
+    },
+  });
+}
+
+describe('parseRecordingEvent', () => {
+  test('extracts recording_id and messages_json array', () => {
+    const sample: ChatMessage[] = [
+      { id: 'c1', platform: 'twitch', channel: 'ch', username: 'u1', text: '!move e4', event: 'chat', timestamp: '2026-12-30T00:00:01Z' },
+    ];
+    const parsed = parseRecordingEvent({
+      id: 'rec-1',
+      platform: '',
+      channel: '',
+      username: '',
+      text: 'recording rec-1 completed',
+      event: 'recording',
+      timestamp: '2026-12-30T00:00:05Z',
+      meta: {
+        recording_id: 'rec-1',
+        messages_json: JSON.stringify(sample),
+      },
+    });
+    expect(parsed).toEqual({ id: 'rec-1', messages: sample });
+  });
+
+  test('returns null on missing or malformed messages_json', () => {
+    expect(
+      parseRecordingEvent({
+        id: 'rec-2',
+        platform: '',
+        channel: '',
+        username: '',
+        text: '',
+        event: 'recording',
+        timestamp: '2026-12-30T00:00:05Z',
+        meta: { recording_id: 'rec-2', messages_json: '{bad json' },
+      }),
+    ).toBeNull();
+  });
+});
+
+describe('GatewayClient', () => {
+  test('sends POST /v1/recordings and consumes SSE event=recording', async () => {
+    const msgs: ChatMessage[] = [
+      { id: '1', platform: 'twitch', channel: 'demo', username: 'alice', text: '!move e4', event: 'chat', timestamp: '2026-12-30T00:00:01Z' },
+    ];
+    const ssePayload = JSON.stringify({
+      id: 'rec-42',
+      event: 'recording',
+      timestamp: '2026-12-30T00:00:04Z',
+      meta: { recording_id: 'rec-42', messages_json: JSON.stringify(msgs) },
+    });
+
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    const mockFetch: FetchFn = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      calls.push({ url, method, body: typeof init?.body === 'string' ? init.body : undefined });
+
+      if (url.includes('/v1/chats/stream')) {
+        return new Response(
+          sseStream([
+            ': ping\n\n',
+            `event: recording\ndata: ${ssePayload.slice(0, 40)}`,
+            `${ssePayload.slice(40)}\n\n`,
+          ]),
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        );
+      }
+      if (url.endsWith('/v1/recordings') && method === 'POST') {
+        return Response.json(
+          { id: 'rec-42', start_at: '2026-12-30T00:00:00Z', end_at: '2026-12-30T00:00:03Z', filter: { events: ['chat'] }, done: false, messages: [] },
+          { status: 202 },
+        );
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    };
+
+    const client = new GatewayClient({ baseUrl: 'http://gw.local:8080/', fetchFn: mockFetch, fallbackGraceMs: 500 });
+    const result = await client.recordWindow(3, { events: ['chat'], platforms: ['twitch'] });
+
+    expect(result).toEqual(msgs);
+    const post = calls.find((c) => c.method === 'POST');
+    expect(post?.url).toBe('http://gw.local:8080/v1/recordings');
+    const parsedBody = JSON.parse(post?.body ?? '{}');
+    expect(parsedBody.duration).toBe('3s');
+    expect(typeof parsedBody.start_at).toBe('string');
+    expect(parsedBody.filter).toEqual({ events: ['chat'], platforms: ['twitch'] });
+  });
+
+  test('falls back to GET /v1/recordings/{id} when SSE drops without event', async () => {
+    const msgs: ChatMessage[] = [
+      { id: '9', platform: 'youtube', channel: 'live', username: 'bob', text: '!move d4', event: 'chat', timestamp: '2026-12-30T00:00:02Z' },
+    ];
+    let getCalls = 0;
+
+    const mockFetch: FetchFn = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/v1/chats/stream')) {
+        return new Response(sseStream([]), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      if (url.endsWith('/v1/recordings') && init?.method === 'POST') {
+        return Response.json({ id: 'rec-9', start_at: '', end_at: '', filter: {}, done: false, messages: [] }, { status: 202 });
+      }
+      if (url.endsWith('/v1/recordings/rec-9')) {
+        getCalls += 1;
+        return Response.json(
+          { id: 'rec-9', start_at: '', end_at: '', filter: {}, done: getCalls >= 2, messages: getCalls >= 2 ? msgs : [] },
+          { status: 200 },
+        );
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    const client = new GatewayClient({
+      baseUrl: 'http://gw.local:8080',
+      fetchFn: mockFetch,
+      pollIntervalMs: 5,
+      pollMaxAttempts: 5,
+    });
+    const result = await client.recordWindow(3, { events: ['chat'] });
+    expect(result).toEqual(msgs);
+    expect(getCalls).toBe(2);
+  });
+
+  test('falls back to GET /v1/recordings/{id} when SSE omits messages_json', async () => {
+    const msgs: ChatMessage[] = [
+      { id: '3', platform: 'kick', channel: 'demo', username: 'eve', text: '!move c4', event: 'chat', timestamp: '2026-12-30T00:00:01Z' },
+    ];
+
+    const mockFetch: FetchFn = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/v1/chats/stream')) {
+        const bad = JSON.stringify({ id: 'rec-3', event: 'recording', timestamp: '2026-12-30T00:00:03Z', meta: { recording_id: 'rec-3' } });
+        return new Response(sseStream([`event: recording\ndata: ${bad}\n\n`]), { status: 200 });
+      }
+      if (url.endsWith('/v1/recordings') && init?.method === 'POST') {
+        return Response.json({ id: 'rec-3', start_at: '', end_at: '', filter: {}, done: false, messages: [] }, { status: 202 });
+      }
+      if (url.endsWith('/v1/recordings/rec-3')) {
+        return Response.json({ id: 'rec-3', start_at: '', end_at: '', filter: {}, done: true, messages: msgs }, { status: 200 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    const client = new GatewayClient({ baseUrl: 'http://gw.local:8080', fetchFn: mockFetch, pollIntervalMs: 5 });
+    expect(await client.recordWindow(3, { events: ['chat'] })).toEqual(msgs);
+  });
+});
