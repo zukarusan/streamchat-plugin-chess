@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { BoardAdapter } from './adapters/types.ts';
 import {
   parseBoardAdapter,
@@ -296,13 +296,83 @@ function parseBearerToken(header: string | null): string | null {
   return match?.[1] ?? null;
 }
 
+const MAX_CONTROL_BODY_BYTES = 4096;
+
+async function readJsonBodyWithCap(
+  req: Request,
+  maxBytes: number,
+): Promise<{ ok: true; body: unknown } | { ok: false; status: number; error: string }> {
+  const contentLengthRaw = req.headers.get('content-length');
+  if (contentLengthRaw !== null) {
+    const contentLength = Number(contentLengthRaw.trim());
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      return { ok: false, status: 413, error: 'Payload Too Large' };
+    }
+  }
+
+  if (!req.body) {
+    return { ok: false, status: 400, error: 'Invalid JSON body' };
+  }
+
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, status: 413, error: 'Payload Too Large' };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false, status: 400, error: 'Invalid JSON body' };
+  }
+
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  try {
+    const text = new TextDecoder().decode(combined);
+    return { ok: true, body: JSON.parse(text) as unknown };
+  } catch {
+    return { ok: false, status: 400, error: 'Invalid JSON body' };
+  }
+}
+
 export function createControlHandler(opts: {
   token?: string;
+  allowedHosts?: Set<string>;
   controller: RuntimeController;
 }): (req: Request) => Promise<Response> {
   const requiredToken = (opts.token ?? '').trim();
+  const allowedHosts = opts.allowedHosts;
 
   return async (req: Request): Promise<Response> => {
+    if (allowedHosts) {
+      const hostHeader = req.headers.get('host')?.trim().toLowerCase() ?? '';
+      if (!hostHeader || !allowedHosts.has(hostHeader)) {
+        return jsonResponse(403, { error: 'forbidden' });
+      }
+    }
+
+    if (req.headers.has('origin')) {
+      return jsonResponse(403, { error: 'forbidden' });
+    }
+    const secFetchSite = req.headers.get('sec-fetch-site')?.trim().toLowerCase();
+    if (secFetchSite === 'cross-site') {
+      return jsonResponse(403, { error: 'forbidden' });
+    }
+
     if (requiredToken) {
       const provided = parseBearerToken(req.headers.get('authorization'));
       if (!provided || !constantTimeEquals(provided, requiredToken)) {
@@ -310,7 +380,12 @@ export function createControlHandler(opts: {
       }
     }
 
-    const pathname = new URL(req.url).pathname;
+    let pathname: string;
+    try {
+      pathname = new URL(req.url).pathname;
+    } catch {
+      return jsonResponse(400, { error: 'Invalid request URL' });
+    }
     if (pathname !== '/config') {
       return jsonResponse(404, { error: 'not found' });
     }
@@ -320,13 +395,18 @@ export function createControlHandler(opts: {
     }
 
     if (req.method === 'POST') {
-      let rawBody: unknown;
-      try {
-        rawBody = await req.json();
-      } catch {
-        return jsonResponse(400, { error: 'Invalid JSON body' });
+      const contentType = req.headers.get('content-type') ?? '';
+      const mediaType = (contentType.split(';', 1)[0] ?? '').trim().toLowerCase();
+      if (mediaType !== 'application/json') {
+        return jsonResponse(415, { error: 'Unsupported Media Type' });
       }
 
+      const parsed = await readJsonBodyWithCap(req, MAX_CONTROL_BODY_BYTES);
+      if (!parsed.ok) {
+        return jsonResponse(parsed.status, { error: parsed.error });
+      }
+
+      const rawBody = parsed.body;
       if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
         return jsonResponse(400, { error: 'Request body must be a JSON object' });
       }
@@ -362,9 +442,7 @@ export function createControlHandler(opts: {
         if (err instanceof ControlError) {
           return jsonResponse(err.status, { error: err.message });
         }
-        return jsonResponse(500, {
-          error: err instanceof Error ? err.message : 'Internal server error',
-        });
+        return jsonResponse(500, { error: 'Internal server error' });
       }
     }
 
@@ -385,8 +463,17 @@ export function startControlServer(opts: {
   controller: RuntimeController;
 }): ControlServerHandle {
   const host = validateControlHost(opts.host);
+  let token = (opts.token ?? '').trim();
+  if (!token) {
+    token = randomBytes(32).toString('hex');
+    console.warn(
+      '[chess] PLUGIN_CONTROL_TOKEN not set; generated ephemeral control token for this session',
+    );
+  }
+  const allowedHosts = new Set<string>();
   const handler = createControlHandler({
-    token: opts.token,
+    token,
+    allowedHosts,
     controller: opts.controller,
   });
   const server = Bun.serve({
@@ -394,9 +481,13 @@ export function startControlServer(opts: {
     port: opts.port,
     fetch: handler,
   });
+  const actualPort = server.port ?? opts.port;
+  allowedHosts.add(`127.0.0.1:${actualPort}`);
+  allowedHosts.add(`localhost:${actualPort}`);
+  allowedHosts.add(`[::1]:${actualPort}`);
   return {
     url: server.url.toString().replace(/\/+$/, ''),
-    port: server.port ?? opts.port,
+    port: actualPort,
     stop: async () => {
       await server.stop(true);
     },

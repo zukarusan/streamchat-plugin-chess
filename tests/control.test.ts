@@ -5,6 +5,7 @@ import {
   ControlError,
   RuntimeController,
   createControlHandler,
+  startControlServer,
   type AdapterFactory,
 } from '../src/control.ts';
 
@@ -494,6 +495,7 @@ describe('createControlHandler', () => {
     const badJson = await handler(
       new Request('http://127.0.0.1:19090/config', {
         method: 'POST',
+        headers: { 'content-type': 'application/json' },
         body: '{invalid',
       }),
     );
@@ -550,5 +552,135 @@ describe('createControlHandler', () => {
 
     await controller.stop();
     await running;
+  });
+
+  test('enforces Host allowlist, Origin/Sec-Fetch-Site guards, Content-Type, 4 KiB body cap, and URL guard', async () => {
+    const log: string[] = [];
+    const controller = new RuntimeController({
+      config: makeTestConfig(),
+      createAdapter: (cfg) => new MockLifecycleAdapter(cfg.boardAdapter, log, 0),
+      gateway: { recordWindow: async () => [] },
+    });
+
+    const ac = new AbortController();
+    const running = controller.start(ac.signal);
+    const handler = createControlHandler({
+      allowedHosts: new Set(['127.0.0.1:19090', 'localhost:19090', '[::1]:19090']),
+      controller,
+    });
+
+    const missingHost = await handler(new Request('http://127.0.0.1:19090/config'));
+    expect(missingHost.status).toBe(403);
+
+    const badHost = await handler(
+      new Request('http://127.0.0.1:19090/config', {
+        headers: { host: 'evil.example:19090' },
+      }),
+    );
+    expect(badHost.status).toBe(403);
+
+    const okHost = await handler(
+      new Request('http://127.0.0.1:19090/config', {
+        headers: { host: 'LOCALHOST:19090' },
+      }),
+    );
+    expect(okHost.status).toBe(200);
+
+    const withOrigin = await handler(
+      new Request('http://127.0.0.1:19090/config', {
+        headers: { host: '127.0.0.1:19090', origin: 'https://evil.example' },
+      }),
+    );
+    expect(withOrigin.status).toBe(403);
+
+    const crossSite = await handler(
+      new Request('http://127.0.0.1:19090/config', {
+        headers: { host: '127.0.0.1:19090', 'sec-fetch-site': 'cross-site' },
+      }),
+    );
+    expect(crossSite.status).toBe(403);
+
+    const wrongContentType = await handler(
+      new Request('http://127.0.0.1:19090/config', {
+        method: 'POST',
+        headers: { host: '127.0.0.1:19090', 'content-type': 'text/plain' },
+        body: JSON.stringify({ boardAdapter: 'lichess' }),
+      }),
+    );
+    expect(wrongContentType.status).toBe(415);
+
+    const charsetContentType = await handler(
+      new Request('http://127.0.0.1:19090/config', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:19090',
+          'content-type': 'Application/JSON; charset=utf-8',
+        },
+        body: JSON.stringify({ boardAdapter: 'lichess' }),
+      }),
+    );
+    expect(charsetContentType.status).toBe(200);
+
+    const headerTooLarge = await handler(
+      new Request('http://127.0.0.1:19090/config', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:19090',
+          'content-type': 'application/json',
+          'content-length': '4097',
+        },
+        body: JSON.stringify({ boardAdapter: 'lichess' }),
+      }),
+    );
+    expect(headerTooLarge.status).toBe(413);
+
+    const streamTooLarge = await handler(
+      new Request('http://127.0.0.1:19090/config', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:19090',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ boardAdapter: 'lichess', pad: 'a'.repeat(4096) }),
+      }),
+    );
+    expect(streamTooLarge.status).toBe(413);
+
+    const badUrl = await handler({
+      url: 'not-a-valid-url',
+      method: 'GET',
+      headers: new Headers({ host: '127.0.0.1:19090' }),
+    } as unknown as Request);
+    expect(badUrl.status).toBe(400);
+
+    await controller.stop();
+    await running;
+  });
+
+  test('startControlServer fails closed with ephemeral token when PLUGIN_CONTROL_TOKEN is empty', async () => {
+    const log: string[] = [];
+    const controller = new RuntimeController({
+      config: makeTestConfig({ controlToken: '' }),
+      createAdapter: (cfg) => new MockLifecycleAdapter(cfg.boardAdapter, log, 0),
+      gateway: { recordWindow: async () => [] },
+    });
+
+    const ac = new AbortController();
+    const running = controller.start(ac.signal);
+    const server = startControlServer({
+      host: '127.0.0.1',
+      port: 0,
+      token: '',
+      controller,
+    });
+
+    try {
+      const res = await fetch(`${server.url}/config`);
+      expect(res.status).toBe(401);
+    } finally {
+      await server.stop();
+      await controller.stop();
+      await running;
+    }
   });
 });
