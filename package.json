@@ -1,6 +1,6 @@
 {
   "name": "streamchat-plugin-chess",
-  "version": "0.1.0-alpha.6",
+  "version": "0.1.0-alpha.7",
   "description": "Community chess voting plugin consuming streamchat-gateway",
   "private": true,
   "type": "module",
@@ -8,6 +8,7 @@
   "scripts": {
     "start": "bun run src/index.ts",
     "setup:browser": "bunx playwright install chromium",
+    "login:chesscom": "bun run src/login-chesscom.ts",
     "test": "bun test",
     "typecheck": "bunx tsc --noEmit"
   },

@@ -23,12 +23,13 @@ bun start
 
 ```sh
 bun run setup:browser
+bun run login:chesscom
 BOARD_ADAPTER=chesscom CHESSCOM_ACK_TOS_RISK=true bun start
 ```
 
 Or use a system browser channel (`CHESSCOM_BROWSER_CHANNEL=chrome` or `msedge`), a custom binary (`CHESSCOM_BROWSER_EXECUTABLE`), or opt-in automatic Chromium download (`CHESSCOM_AUTO_INSTALL_BROWSER=true`). When bundled Playwright Chromium is missing and neither an explicit override nor `CHESSCOM_AUTO_INSTALL_BROWSER=true` is configured, the adapter automatically falls back to system `chrome` then `msedge` channels (always headed).
 
-Log in manually inside the opened Chromium window (stored locally in `CHESSCOM_USER_DATA_DIR`, gitignored as `.chesscom-profile/`). If a login, verification, or CAPTCHA gate appears, the plugin aborts cleanly and asks you to complete it manually.
+Run `bun run login:chesscom` first to log in or complete manual verification inside the persistent Chromium profile (`CHESSCOM_USER_DATA_DIR`, gitignored as `.chesscom-profile/`), then close the browser window before starting the plugin. If a login, verification, or CAPTCHA gate appears during play, the plugin aborts cleanly and asks you to run `bun run login:chesscom`.
 
 ## Vote Rules
 

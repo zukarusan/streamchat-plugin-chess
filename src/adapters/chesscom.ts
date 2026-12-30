@@ -1,4 +1,5 @@
 import { Chess } from 'chess.js';
+import type { BrowserContext } from 'playwright';
 import type { BoardAdapter, Color, GameState, GameStatus, TimeControl } from './types.ts';
 
 export const CHESSCOM_TOS_ERROR =
@@ -14,7 +15,7 @@ export class ChessComUnsupportedError extends Error {
 export class ChessComGateError extends Error {
   constructor(reason: string) {
     super(
-      `Chess.com session requires manual action (${reason}). Complete login or verification manually in the visible browser window and restart.`,
+      `Chess.com session requires manual action (${reason}). Run \`bun run login:chesscom\` to complete login or verification manually in a persistent browser window, close it when done, then restart.`,
     );
     this.name = 'ChessComGateError';
   }
@@ -59,6 +60,16 @@ export interface ChessComLaunchOptions {
 }
 
 export type ChessComLauncher = (userDataDir: string, options: ChessComLaunchOptions) => Promise<ChessComContext>;
+
+export interface PersistentChessComContextOptions {
+  userDataDir: string;
+  browserExecutable?: string;
+  browserChannel?: string;
+  autoInstallBrowser?: boolean;
+  signal?: AbortSignal;
+  installBrowser?: (signal?: AbortSignal) => Promise<void>;
+  launch?: (userDataDir: string, options: ChessComLaunchOptions) => Promise<BrowserContext>;
+}
 
 export interface ChessComAdapterOptions {
   ackTosRisk: boolean;
@@ -263,13 +274,117 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+async function defaultLaunchBrowserContext(
+  userDataDir: string,
+  options: ChessComLaunchOptions,
+): Promise<BrowserContext> {
+  const { chromium } = await import('playwright');
+  return chromium.launchPersistentContext(userDataDir, options);
+}
+
+async function launchWithBrowserFallback<T>(opts: {
+  userDataDir: string;
+  browserExecutable?: string;
+  browserChannel?: string;
+  autoInstallBrowser?: boolean;
+  signal?: AbortSignal;
+  installBrowser?: (signal?: AbortSignal) => Promise<void>;
+  installState?: { attempted: boolean };
+  launch: (userDataDir: string, options: ChessComLaunchOptions) => Promise<T>;
+}): Promise<T> {
+  const { signal } = opts;
+  if (signal?.aborted) {
+    throw abortError(signal);
+  }
+  const userDataDir = (opts.userDataDir || '.chesscom-profile').trim() || '.chesscom-profile';
+  const browserExecutable = (opts.browserExecutable || '').trim();
+  const browserChannel = (opts.browserChannel || '').trim();
+  const installBrowser = opts.installBrowser ?? defaultInstallBrowser;
+  const launchOptions = buildLaunchOptions({
+    browserExecutable,
+    browserChannel,
+  });
+
+  try {
+    return await opts.launch(userDataDir, launchOptions);
+  } catch (err) {
+    if (!isMissingBrowserError(err)) {
+      throw err;
+    }
+    if (browserExecutable || browserChannel) {
+      throw new Error(missingBrowserHelpMessage(err));
+    }
+    if (opts.autoInstallBrowser) {
+      if (opts.installState?.attempted) {
+        throw new Error(missingBrowserHelpMessage(err));
+      }
+      if (signal?.aborted) {
+        throw abortError(signal);
+      }
+      if (opts.installState) {
+        opts.installState.attempted = true;
+      }
+      console.log(
+        "[chess] Playwright Chromium missing; installing via 'bun x playwright install chromium'...",
+      );
+      await installBrowser(signal);
+      if (signal?.aborted) {
+        throw abortError(signal);
+      }
+      try {
+        return await opts.launch(userDataDir, launchOptions);
+      } catch (retryErr) {
+        if (isMissingBrowserError(retryErr)) {
+          throw new Error(missingBrowserHelpMessage(retryErr));
+        }
+        throw retryErr;
+      }
+    }
+
+    for (const channel of FALLBACK_BROWSER_CHANNELS) {
+      if (signal?.aborted) {
+        throw abortError(signal);
+      }
+      try {
+        const ctx = await opts.launch(
+          userDataDir,
+          buildLaunchOptions({ browserChannel: channel }),
+        );
+        console.log(`[chess] bundled Playwright Chromium missing; using system ${channel} browser`);
+        return ctx;
+      } catch (fallbackErr) {
+        if (!isMissingChannelError(fallbackErr)) {
+          throw fallbackErr;
+        }
+      }
+    }
+    if (signal?.aborted) {
+      throw abortError(signal);
+    }
+    throw new Error(missingBrowserHelpMessage(err));
+  }
+}
+
+export async function launchPersistentChessComContext(
+  opts: PersistentChessComContextOptions,
+): Promise<BrowserContext> {
+  return launchWithBrowserFallback({
+    userDataDir: opts.userDataDir,
+    browserExecutable: opts.browserExecutable,
+    browserChannel: opts.browserChannel,
+    autoInstallBrowser: opts.autoInstallBrowser,
+    signal: opts.signal,
+    installBrowser: opts.installBrowser,
+    launch: opts.launch ?? defaultLaunchBrowserContext,
+  });
+}
+
 // shortcut: Chess.com web DOM selectors are undocumented and brittle; verify against live board UI.
 async function defaultPlaywrightLauncher(
   userDataDir: string,
   options: ChessComLaunchOptions,
 ): Promise<ChessComContext> {
-  const { chromium } = await import('playwright');
-  const ctx = await chromium.launchPersistentContext(userDataDir, options);
+  const ctx = await defaultLaunchBrowserContext(userDataDir, options);
   const pwPage = ctx.pages()[0] ?? (await ctx.newPage());
 
   const page: ChessComPage = {
@@ -365,7 +480,7 @@ export class ChessComAdapter implements BoardAdapter {
   private ctx: ChessComContext | null = null;
   private state: GameState | null = null;
   private lastUrl = '';
-  private installAttempted = false;
+  private readonly installState = { attempted: false };
 
   constructor(opts: ChessComAdapterOptions) {
     if (!opts.ackTosRisk) {
@@ -386,66 +501,16 @@ export class ChessComAdapter implements BoardAdapter {
   }
 
   private async launchContext(signal?: AbortSignal): Promise<ChessComContext> {
-    const launchOptions = buildLaunchOptions({
+    return launchWithBrowserFallback({
+      userDataDir: this.userDataDir,
       browserExecutable: this.browserExecutable,
       browserChannel: this.browserChannel,
+      autoInstallBrowser: this.autoInstallBrowser,
+      signal,
+      installBrowser: this.installBrowser,
+      installState: this.installState,
+      launch: this.launcher,
     });
-    try {
-      return await this.launcher(this.userDataDir, launchOptions);
-    } catch (err) {
-      if (!isMissingBrowserError(err)) {
-        throw err;
-      }
-      if (this.browserExecutable || this.browserChannel) {
-        throw new Error(missingBrowserHelpMessage(err));
-      }
-      if (this.autoInstallBrowser) {
-        if (this.installAttempted) {
-          throw new Error(missingBrowserHelpMessage(err));
-        }
-        if (signal?.aborted) {
-          throw abortError(signal);
-        }
-        this.installAttempted = true;
-        console.log(
-          "[chess] Playwright Chromium missing; installing via 'bun x playwright install chromium'...",
-        );
-        await this.installBrowser(signal);
-        if (signal?.aborted) {
-          throw abortError(signal);
-        }
-        try {
-          return await this.launcher(this.userDataDir, launchOptions);
-        } catch (retryErr) {
-          if (isMissingBrowserError(retryErr)) {
-            throw new Error(missingBrowserHelpMessage(retryErr));
-          }
-          throw retryErr;
-        }
-      }
-
-      for (const channel of FALLBACK_BROWSER_CHANNELS) {
-        if (signal?.aborted) {
-          throw abortError(signal);
-        }
-        try {
-          const ctx = await this.launcher(
-            this.userDataDir,
-            buildLaunchOptions({ browserChannel: channel }),
-          );
-          console.log(`[chess] bundled Playwright Chromium missing; using system ${channel} browser`);
-          return ctx;
-        } catch (fallbackErr) {
-          if (!isMissingChannelError(fallbackErr)) {
-            throw fallbackErr;
-          }
-        }
-      }
-      if (signal?.aborted) {
-        throw abortError(signal);
-      }
-      throw new Error(missingBrowserHelpMessage(err));
-    }
   }
 
   private async readVerifiedState(page: ChessComPage): Promise<GameState> {
