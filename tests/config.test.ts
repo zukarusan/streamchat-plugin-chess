@@ -17,6 +17,7 @@ describe('loadConfig', () => {
     expect(cfg.chesscomBrowserExecutable).toBe('');
     expect(cfg.chesscomBrowserChannel).toBe('');
     expect(cfg.chesscomAutoInstallBrowser).toBe(false);
+    expect(cfg.chesscomManualStart).toBe(false);
   });
 
   test('parses chesscom browser configuration and rejects mutually exclusive options', () => {
@@ -37,6 +38,10 @@ describe('loadConfig', () => {
     expect(withChannel.chesscomBrowserExecutable).toBe('');
     expect(withChannel.chesscomBrowserChannel).toBe('msedge');
     expect(withChannel.chesscomAutoInstallBrowser).toBe(true);
+
+    expect(loadConfig({ CHESSCOM_MANUAL_START: 'true' }).chesscomManualStart).toBe(true);
+    expect(loadConfig({ CHESSCOM_MANUAL_START: '1' }).chesscomManualStart).toBe(true);
+    expect(loadConfig({ CHESSCOM_MANUAL_START: 'false' }).chesscomManualStart).toBe(false);
 
     expect(() =>
       loadConfig({

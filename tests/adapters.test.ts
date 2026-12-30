@@ -1,5 +1,11 @@
 import { describe, expect, test } from 'bun:test';
-import { LichessBotAdapter, readNdjsonStream } from '../src/adapters/lichess.ts';
+import {
+  LichessBotAdapter,
+  LichessMoveNotAppliedError,
+  LichessNotYourTurnError,
+  mapLichessStatus,
+  readNdjsonStream,
+} from '../src/adapters/lichess.ts';
 import type { FetchFn } from '../src/gateway.ts';
 
 function ndjsonStream(chunks: string[]): ReadableStream<Uint8Array> {
@@ -299,5 +305,409 @@ describe('LichessBotAdapter', () => {
     const reason = new Error('already stopped');
     ac.abort(reason);
     await expect(adapter.waitForUpdate(ac.signal)).rejects.toBe(reason);
+  });
+
+  test('mapLichessStatus maps known draw statuses to draw and unknown statuses to aborted', () => {
+    for (const s of ['draw', 'stalemate', 'insufficient', 'repetition', 'fiftyMove', 'agreement', 'unknownFinish']) {
+      expect(mapLichessStatus(s)).toBe('draw');
+    }
+    expect(mapLichessStatus('created')).toBe('ongoing');
+    expect(mapLichessStatus('started')).toBe('ongoing');
+    expect(mapLichessStatus('mate')).toBe('checkmate');
+    expect(mapLichessStatus('resign')).toBe('resign');
+    expect(mapLichessStatus('timeout')).toBe('timeout');
+    expect(mapLichessStatus('outoftime')).toBe('timeout');
+    expect(mapLichessStatus('aborted')).toBe('aborted');
+    expect(mapLichessStatus('noStart')).toBe('aborted');
+    expect(mapLichessStatus('someFutureStatus')).toBe('aborted');
+    expect(mapLichessStatus('')).toBe('aborted');
+  });
+
+  test('rejects gameFull when neither white nor black matches botId', async () => {
+    const mockFetch: FetchFn = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/account')) return Response.json({ id: 'mybot' });
+      if (url.endsWith('/api/stream/event')) {
+        return new Response(ndjsonStream([`${JSON.stringify({ type: 'gameStart', game: { gameId: 'g-mismatch' } })}\n`]));
+      }
+      if (url.endsWith('/api/bot/game/stream/g-mismatch')) {
+        return new Response(
+          ndjsonStream([
+            `${JSON.stringify({
+              type: 'gameFull',
+              id: 'g-mismatch',
+              initialFen: 'startpos',
+              white: { id: 'alice' },
+              black: { id: 'bob' },
+              state: { moves: '', status: 'started' },
+            })}\n`,
+          ]),
+        );
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    const adapter = new LichessBotAdapter({ token: 'super-secret-tok', apiUrl: 'https://lichess.test', fetchFn: mockFetch });
+    let err: unknown;
+    try {
+      await adapter.startMatch('blitz');
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(Error);
+    expect(String(err)).toMatch(/does not include bot "mybot"/i);
+    expect(String(err)).not.toContain('super-secret-tok');
+    await adapter.close();
+  });
+
+  test('submitMove rejects with LichessNotYourTurnError without calling fetch', async () => {
+    let moveFetchCalled = false;
+    const mockFetch: FetchFn = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/move/')) {
+        moveFetchCalled = true;
+        return Response.json({ ok: true });
+      }
+      if (url.endsWith('/api/account')) return Response.json({ id: 'mybot' });
+      if (url.endsWith('/api/stream/event')) {
+        return new Response(ndjsonStream([`${JSON.stringify({ type: 'gameStart', game: { gameId: 'g-turn' } })}\n`]));
+      }
+      if (url.endsWith('/api/bot/game/stream/g-turn')) {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(
+                new TextEncoder().encode(
+                  `${JSON.stringify({
+                    type: 'gameFull',
+                    id: 'g-turn',
+                    initialFen: 'startpos',
+                    white: { id: 'rival' },
+                    black: { id: 'mybot' },
+                    state: { moves: '', status: 'started' },
+                  })}\n`,
+                ),
+              );
+            },
+          }),
+        );
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    const adapter = new LichessBotAdapter({ token: 'tok', apiUrl: 'https://lichess.test', fetchFn: mockFetch });
+    await adapter.startMatch('blitz');
+    await expect(adapter.submitMove('e7e5')).rejects.toBeInstanceOf(LichessNotYourTurnError);
+    expect(moveFetchCalled).toBe(false);
+    await adapter.close();
+  });
+
+  test('submitMove rejects illegal UCI without calling fetch', async () => {
+    let moveFetchCalled = false;
+    const mockFetch: FetchFn = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/move/')) {
+        moveFetchCalled = true;
+        return Response.json({ ok: true });
+      }
+      if (url.endsWith('/api/account')) return Response.json({ id: 'mybot' });
+      if (url.endsWith('/api/stream/event')) {
+        return new Response(ndjsonStream([`${JSON.stringify({ type: 'gameStart', game: { gameId: 'g-illegal' } })}\n`]));
+      }
+      if (url.endsWith('/api/bot/game/stream/g-illegal')) {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(
+                new TextEncoder().encode(
+                  `${JSON.stringify({
+                    type: 'gameFull',
+                    id: 'g-illegal',
+                    initialFen: 'startpos',
+                    white: { id: 'mybot' },
+                    black: { id: 'rival' },
+                    state: { moves: '', status: 'started' },
+                  })}\n`,
+                ),
+              );
+            },
+          }),
+        );
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    const adapter = new LichessBotAdapter({ token: 'tok', apiUrl: 'https://lichess.test', fetchFn: mockFetch });
+    await adapter.startMatch('blitz');
+    await expect(adapter.submitMove('e2e5')).rejects.toThrow(/Illegal move "e2e5"/);
+    expect(moveFetchCalled).toBe(false);
+    await adapter.close();
+  });
+
+  test('submitMove waits past unrelated gameState until moves.length increases', async () => {
+    let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+    const enc = new TextEncoder();
+
+    const mockFetch: FetchFn = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/account')) return Response.json({ id: 'mybot' });
+      if (url.endsWith('/api/stream/event')) {
+        return new Response(ndjsonStream([`${JSON.stringify({ type: 'gameStart', game: { gameId: 'g-confirm' } })}\n`]));
+      }
+      if (url.endsWith('/api/bot/game/stream/g-confirm')) {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              ctrl = c;
+              c.enqueue(
+                enc.encode(
+                  `${JSON.stringify({
+                    type: 'gameFull',
+                    id: 'g-confirm',
+                    initialFen: 'startpos',
+                    white: { id: 'mybot' },
+                    black: { id: 'rival' },
+                    state: { moves: '', status: 'started' },
+                  })}\n`,
+                ),
+              );
+            },
+          }),
+        );
+      }
+      if (url.endsWith('/api/bot/game/g-confirm/move/e2e4')) {
+        setTimeout(() => {
+          // Stale/unrelated update: ply count unchanged.
+          ctrl.enqueue(enc.encode(`${JSON.stringify({ type: 'gameState', moves: '', status: 'started' })}\n`));
+        }, 5);
+        setTimeout(() => {
+          // Actual confirmation: ply count grew.
+          ctrl.enqueue(enc.encode(`${JSON.stringify({ type: 'gameState', moves: 'e2e4', status: 'started' })}\n`));
+        }, 20);
+        return Response.json({ ok: true });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    const adapter = new LichessBotAdapter({
+      token: 'tok',
+      apiUrl: 'https://lichess.test',
+      confirmTimeoutMs: 500,
+      fetchFn: mockFetch,
+    });
+    await adapter.startMatch('blitz');
+    const after = await adapter.submitMove('e2e4');
+    expect(after.moves).toEqual(['e2e4']);
+    expect(after.turn).toBe('black');
+    await adapter.close();
+  });
+
+  test('submitMove throws LichessMoveNotAppliedError when confirmation times out', async () => {
+    const mockFetch: FetchFn = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/account')) return Response.json({ id: 'mybot' });
+      if (url.endsWith('/api/stream/event')) {
+        return new Response(ndjsonStream([`${JSON.stringify({ type: 'gameStart', game: { gameId: 'g-timeout' } })}\n`]));
+      }
+      if (url.endsWith('/api/bot/game/stream/g-timeout')) {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(
+                new TextEncoder().encode(
+                  `${JSON.stringify({
+                    type: 'gameFull',
+                    id: 'g-timeout',
+                    initialFen: 'startpos',
+                    white: { id: 'mybot' },
+                    black: { id: 'rival' },
+                    state: { moves: '', status: 'started' },
+                  })}\n`,
+                ),
+              );
+            },
+          }),
+        );
+      }
+      if (url.endsWith('/api/bot/game/g-timeout/move/e2e4')) {
+        return Response.json({ ok: true });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    const adapter = new LichessBotAdapter({
+      token: 'tok',
+      apiUrl: 'https://lichess.test',
+      confirmTimeoutMs: 40,
+      fetchFn: mockFetch,
+    });
+    await adapter.startMatch('blitz');
+    await expect(adapter.submitMove('e2e4')).rejects.toBeInstanceOf(LichessMoveNotAppliedError);
+    await adapter.close();
+  });
+
+  test('submitMove honours AbortSignal during confirmation wait', async () => {
+    const mockFetch: FetchFn = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/account')) return Response.json({ id: 'mybot' });
+      if (url.endsWith('/api/stream/event')) {
+        return new Response(ndjsonStream([`${JSON.stringify({ type: 'gameStart', game: { gameId: 'g-abort' } })}\n`]));
+      }
+      if (url.endsWith('/api/bot/game/stream/g-abort')) {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(
+                new TextEncoder().encode(
+                  `${JSON.stringify({
+                    type: 'gameFull',
+                    id: 'g-abort',
+                    initialFen: 'startpos',
+                    white: { id: 'mybot' },
+                    black: { id: 'rival' },
+                    state: { moves: '', status: 'started' },
+                  })}\n`,
+                ),
+              );
+            },
+          }),
+        );
+      }
+      if (url.endsWith('/api/bot/game/g-abort/move/e2e4')) {
+        return Response.json({ ok: true });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    const adapter = new LichessBotAdapter({
+      token: 'tok',
+      apiUrl: 'https://lichess.test',
+      confirmTimeoutMs: 5_000,
+      fetchFn: mockFetch,
+    });
+    await adapter.startMatch('blitz');
+    const ac = new AbortController();
+    const reason = new Error('caller cancelled');
+    setTimeout(() => ac.abort(reason), 15);
+    await expect(adapter.submitMove('e2e4', ac.signal)).rejects.toBe(reason);
+    await adapter.close();
+  });
+
+  test('rematch returns null on challengeDeclined', async () => {
+    let eventCalls = 0;
+    const mockFetch: FetchFn = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/account')) return Response.json({ id: 'mybot' });
+      if (url.endsWith('/api/stream/event')) {
+        eventCalls += 1;
+        if (eventCalls === 1) {
+          return new Response(ndjsonStream([`${JSON.stringify({ type: 'gameStart', game: { gameId: 'g1' } })}\n`]));
+        }
+        return new Response(
+          ndjsonStream([
+            `${JSON.stringify({
+              type: 'challengeDeclined',
+              challenge: { id: 'ch-99', destUser: { id: 'rival' } },
+            })}\n`,
+          ]),
+        );
+      }
+      if (url.endsWith('/api/bot/challenge/rival')) {
+        return Response.json({ challenge: { id: 'ch-99' } });
+      }
+      if (url.endsWith('/api/bot/game/stream/g1')) {
+        return new Response(
+          ndjsonStream([
+            `${JSON.stringify({
+              type: 'gameFull',
+              id: 'g1',
+              initialFen: 'startpos',
+              white: { id: 'mybot' },
+              black: { id: 'rival' },
+              state: { moves: '', status: 'resign', winner: 'white' },
+            })}\n`,
+          ]),
+        );
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    const adapter = new LichessBotAdapter({
+      token: 'tok',
+      apiUrl: 'https://lichess.test',
+      opponent: 'rival',
+      rematch: true,
+      rematchTimeoutMs: 500,
+      fetchFn: mockFetch,
+    });
+    await adapter.startMatch('blitz');
+    expect(await adapter.rematch()).toBeNull();
+    await adapter.close();
+  });
+
+  test('rematch returns null on rematchTimeoutMs timeout without hanging', async () => {
+    let eventCalls = 0;
+    const mockFetch: FetchFn = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/account')) return Response.json({ id: 'mybot' });
+      if (url.endsWith('/api/stream/event')) {
+        eventCalls += 1;
+        if (eventCalls === 1) {
+          return new Response(ndjsonStream([`${JSON.stringify({ type: 'gameStart', game: { gameId: 'g1' } })}\n`]));
+        }
+        // Hold stream open until aborted by timeout.
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              init?.signal?.addEventListener('abort', () => {
+                try {
+                  c.close();
+                } catch {
+                  // already closed
+                }
+              });
+            },
+          }),
+        );
+      }
+      if (url.endsWith('/api/bot/challenge/rival')) {
+        return Response.json({ challenge: { id: 'ch-slow' } });
+      }
+      if (url.endsWith('/api/bot/game/stream/g1')) {
+        return new Response(
+          ndjsonStream([
+            `${JSON.stringify({
+              type: 'gameFull',
+              id: 'g1',
+              initialFen: 'startpos',
+              white: { id: 'mybot' },
+              black: { id: 'rival' },
+              state: { moves: '', status: 'resign', winner: 'white' },
+            })}\n`,
+          ]),
+        );
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    const adapter = new LichessBotAdapter({
+      token: 'tok',
+      apiUrl: 'https://lichess.test',
+      opponent: 'rival',
+      rematch: true,
+      rematchTimeoutMs: 40,
+      fetchFn: mockFetch,
+    });
+    await adapter.startMatch('blitz');
+    expect(await adapter.rematch()).toBeNull();
+    await adapter.close();
+  });
+
+  test('close cancels pending waits cleanly and is idempotent', async () => {
+    const adapter = new LichessBotAdapter({ token: 'tok', apiUrl: 'https://lichess.test' });
+    const pending = adapter.waitForUpdate();
+    await adapter.close();
+    await expect(pending).rejects.toThrow(/Adapter closed/i);
+    await adapter.close();
   });
 });
