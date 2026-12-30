@@ -18,10 +18,45 @@ export interface Config {
   chesscomAckTosRisk: boolean;
   chesscomUserDataDir: string;
   chesscomBaseUrl: string;
+  controlHost: string;
+  controlPort: number | null;
+  controlToken: string;
 }
 
 const TIME_CONTROLS = new Set<TimeControl>(['bullet', 'blitz', 'rapid']);
 const ADAPTERS = new Set<BoardAdapterKind>(['lichess', 'chesscom']);
+const CONTROL_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+
+export function validateControlHost(host: string): string {
+  const normalized = host.trim().toLowerCase();
+  if (!CONTROL_HOSTS.has(normalized)) {
+    throw new Error(
+      `Invalid control host: "${host}" (expected loopback host: 127.0.0.1, localhost, or ::1)`,
+    );
+  }
+  return normalized;
+}
+
+export function parseBoardAdapter(raw: unknown): BoardAdapterKind {
+  if (typeof raw !== 'string') {
+    throw new Error(`Invalid boardAdapter: expected string, got ${typeof raw}`);
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (!ADAPTERS.has(normalized as BoardAdapterKind)) {
+    throw new Error(`Invalid boardAdapter: "${raw}" (expected lichess or chesscom)`);
+  }
+  return normalized as BoardAdapterKind;
+}
+
+function parseControlPort(raw: string | undefined): number | null {
+  if (raw === undefined || raw.trim() === '') return null;
+  const trimmed = raw.trim();
+  const n = Number(trimmed);
+  if (!/^\d+$/.test(trimmed) || !Number.isInteger(n) || n < 1 || n > 65535) {
+    throw new Error(`Invalid control port: expected integer in 1..65535, got "${raw}"`);
+  }
+  return n;
+}
 
 function parseCsv(value: string | undefined): string[] {
   if (!value) return [];
@@ -72,10 +107,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     throw new Error(`Invalid MATCH_TIME_CONTROL: "${timeControlRaw}" (expected bullet, blitz, or rapid)`);
   }
 
-  const boardAdapterRaw = (env.BOARD_ADAPTER || 'lichess').trim().toLowerCase() as BoardAdapterKind;
-  if (!ADAPTERS.has(boardAdapterRaw)) {
-    throw new Error(`Invalid BOARD_ADAPTER: "${boardAdapterRaw}" (expected lichess or chesscom)`);
-  }
+  const boardAdapterRaw = parseBoardAdapter(env.BOARD_ADAPTER || 'lichess');
 
   const lichessApiUrl = normalizeHttpUrl(
     'LICHESS_API_URL',
@@ -93,6 +125,18 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     env.CHESSCOM_BASE_URL || 'https://www.chess.com',
   );
 
+  const controlHost = validateControlHost(
+    env.PLUGIN_CONTROL_HOST !== undefined && env.PLUGIN_CONTROL_HOST.trim() !== ''
+      ? env.PLUGIN_CONTROL_HOST
+      : '127.0.0.1',
+  );
+  const controlPortRaw =
+    env.PLUGIN_CONTROL_PORT !== undefined && env.PLUGIN_CONTROL_PORT.trim() !== ''
+      ? env.PLUGIN_CONTROL_PORT
+      : env.CONTROL_PORT;
+  const controlPort = parseControlPort(controlPortRaw);
+  const controlToken = (env.PLUGIN_CONTROL_TOKEN || '').trim();
+
   return {
     gatewayHttpUrl,
     chatPlatforms: parseCsv(env.CHAT_PLATFORMS),
@@ -109,5 +153,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     chesscomAckTosRisk,
     chesscomUserDataDir,
     chesscomBaseUrl,
+    controlHost,
+    controlPort,
+    controlToken,
   };
 }
