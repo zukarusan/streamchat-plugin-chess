@@ -104,6 +104,7 @@ export async function readNdjsonStream(
       }
     }
 
+    buffer += decoder.decode();
     const tail = buffer.trim();
     if (tail && !signal?.aborted) {
       await onObject(JSON.parse(tail) as Record<string, unknown>);
@@ -254,7 +255,8 @@ export class LichessBotAdapter implements BoardAdapter {
     return foundGameId;
   }
 
-  private updateState(next: GameState): void {
+  private updateState(next: GameState, controller: AbortController): void {
+    if (this.gameAbort !== controller) return;
     this.state = next;
     this.version += 1;
     const pending = this.waiters;
@@ -302,6 +304,7 @@ export class LichessBotAdapter implements BoardAdapter {
           await readNdjsonStream(
             res.body,
             (obj) => {
+              if (this.gameAbort !== controller) return true;
               if (obj.type === 'gameFull') {
                 const white = obj.white as { id?: string } | undefined;
                 const black = obj.black as { id?: string } | undefined;
@@ -320,7 +323,7 @@ export class LichessBotAdapter implements BoardAdapter {
                   st.status ?? 'started',
                   st.winner,
                 );
-                this.updateState(next);
+                this.updateState(next, controller);
                 if (!settled) {
                   settled = true;
                   resolve(next);
@@ -334,7 +337,7 @@ export class LichessBotAdapter implements BoardAdapter {
                   typeof obj.status === 'string' ? obj.status : 'started',
                   obj.winner as Color | undefined,
                 );
-                this.updateState(next);
+                this.updateState(next, controller);
                 if (!settled) {
                   settled = true;
                   resolve(next);
@@ -343,13 +346,42 @@ export class LichessBotAdapter implements BoardAdapter {
             },
             controller.signal,
           );
-          if (!settled) {
-            const err = new Error(`Lichess game stream ${gameId} ended before gameFull`);
-            settled = true;
-            reject(err);
+          if (this.gameAbort !== controller) {
+            if (!settled) {
+              settled = true;
+              reject(parentSignal?.reason ?? new DOMException('Aborted', 'AbortError'));
+            }
+            return;
+          }
+          if (controller.signal.aborted) {
+            const err = parentSignal?.reason ?? new DOMException('Aborted', 'AbortError');
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+            this.failWaiters(err);
+            return;
+          }
+          if (!this.state || this.state.status === 'ongoing') {
+            const err = new Error(
+              !this.state
+                ? `Lichess game stream ${gameId} ended before gameFull`
+                : `Lichess game stream ${gameId} ended unexpectedly while game was ongoing`,
+            );
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
             this.failWaiters(err);
           }
         } catch (err) {
+          if (this.gameAbort !== controller) {
+            if (!settled) {
+              settled = true;
+              reject(parentSignal?.reason ?? err);
+            }
+            return;
+          }
           if (!settled) {
             settled = true;
             reject(err);
@@ -401,6 +433,9 @@ export class LichessBotAdapter implements BoardAdapter {
   }
 
   async waitForUpdate(signal?: AbortSignal): Promise<GameState> {
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+    }
     const currentVersion = this.version;
     if (this.streamError) throw this.streamError;
 

@@ -1,5 +1,4 @@
 import { describe, expect, test } from 'bun:test';
-import { CHESSCOM_TOS_ERROR, ChessComStubAdapter, ChessComUnsupportedError } from '../src/adapters/chesscom_stub.ts';
 import { LichessBotAdapter, readNdjsonStream } from '../src/adapters/lichess.ts';
 import type { FetchFn } from '../src/gateway.ts';
 
@@ -12,20 +11,6 @@ function ndjsonStream(chunks: string[]): ReadableStream<Uint8Array> {
     },
   });
 }
-
-describe('ChessComStubAdapter', () => {
-  test('rejects every action with explicit ToS / Fair Play error', async () => {
-    const stub = new ChessComStubAdapter();
-    expect(stub.previewUrl()).toBe('');
-    await expect(stub.startMatch('blitz')).rejects.toThrow(ChessComUnsupportedError);
-    await expect(stub.startMatch('blitz')).rejects.toThrow(CHESSCOM_TOS_ERROR);
-    await expect(stub.getState()).rejects.toThrow(/Terms of Service/i);
-    await expect(stub.waitForUpdate()).rejects.toThrow(/Fair Play/i);
-    await expect(stub.submitMove('e2e4')).rejects.toThrow(ChessComUnsupportedError);
-    await expect(stub.rematch()).rejects.toThrow(ChessComUnsupportedError);
-    await expect(stub.close()).resolves.toBeUndefined();
-  });
-});
 
 describe('readNdjsonStream', () => {
   test('parses split chunks and trailing line without newline', async () => {
@@ -175,5 +160,144 @@ describe('LichessBotAdapter', () => {
     expect(challengeCall?.body).toContain('clock.increment=2');
 
     await adapter.close();
+  });
+
+  test('fails pending waitForUpdate on clean EOF while game is ongoing', async () => {
+    let closeStream!: () => void;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const enc = new TextEncoder();
+        controller.enqueue(
+          enc.encode(
+            `${JSON.stringify({
+              type: 'gameFull',
+              id: 'eof1',
+              initialFen: 'startpos',
+              white: { id: 'mybot' },
+              black: { id: 'opp' },
+              state: { moves: '', status: 'started' },
+            })}\n`,
+          ),
+        );
+        closeStream = () => controller.close();
+      },
+    });
+
+    const mockFetch: FetchFn = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/account')) return Response.json({ id: 'mybot' });
+      if (url.endsWith('/api/stream/event')) {
+        return new Response(ndjsonStream([`${JSON.stringify({ type: 'gameStart', game: { gameId: 'eof1' } })}\n`]));
+      }
+      if (url.endsWith('/api/bot/game/stream/eof1')) {
+        return new Response(body);
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    const adapter = new LichessBotAdapter({ token: 'tok', apiUrl: 'https://lichess.test', fetchFn: mockFetch });
+    await adapter.startMatch('blitz');
+    const waiting = adapter.waitForUpdate();
+    closeStream();
+    await expect(waiting).rejects.toThrow(/ended unexpectedly while game was ongoing/i);
+    await adapter.close();
+  });
+
+  test('rematch isolates aborted previous stream from new game state and waiters', async () => {
+    let streamIdx = 0;
+    let game1Controller!: ReadableStreamDefaultController<Uint8Array>;
+    let game2Controller!: ReadableStreamDefaultController<Uint8Array>;
+    const enc = new TextEncoder();
+
+    const mockFetch: FetchFn = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/account')) return Response.json({ id: 'mybot' });
+      if (url.endsWith('/api/stream/event')) {
+        const id = streamIdx === 0 ? 'old1' : 'new2';
+        return new Response(ndjsonStream([`${JSON.stringify({ type: 'gameStart', game: { gameId: id } })}\n`]));
+      }
+      if (url.endsWith('/api/bot/challenge/rival')) return Response.json({ ok: true });
+      if (url.endsWith('/api/bot/game/stream/old1')) {
+        streamIdx += 1;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              game1Controller = c;
+              c.enqueue(
+                enc.encode(
+                  `${JSON.stringify({
+                    type: 'gameFull',
+                    id: 'old1',
+                    initialFen: 'startpos',
+                    white: { id: 'mybot' },
+                    black: { id: 'rival' },
+                    state: { moves: '', status: 'started' },
+                  })}\n`,
+                ),
+              );
+            },
+          }),
+        );
+      }
+      if (url.endsWith('/api/bot/game/stream/new2')) {
+        streamIdx += 1;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              game2Controller = c;
+              c.enqueue(
+                enc.encode(
+                  `${JSON.stringify({
+                    type: 'gameFull',
+                    id: 'new2',
+                    initialFen: 'startpos',
+                    white: { id: 'rival' },
+                    black: { id: 'mybot' },
+                    state: { moves: '', status: 'started' },
+                  })}\n`,
+                ),
+              );
+            },
+          }),
+        );
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    const adapter = new LichessBotAdapter({
+      token: 'tok',
+      apiUrl: 'https://lichess.test',
+      opponent: 'rival',
+      rematch: true,
+      fetchFn: mockFetch,
+    });
+
+    await adapter.startMatch('blitz');
+    const g2 = await adapter.rematch();
+    expect(g2?.gameId).toBe('new2');
+
+    // Now start waiting on game2 and let stale game1 stream close/emit safely.
+    const nextMove = adapter.waitForUpdate();
+    try {
+      game1Controller.enqueue(enc.encode(`${JSON.stringify({ type: 'gameState', moves: 'a2a3', status: 'aborted' })}\n`));
+      game1Controller.close();
+    } catch {
+      // Stream may already be cancelled by abort signal.
+    }
+
+    game2Controller.enqueue(enc.encode(`${JSON.stringify({ type: 'gameState', moves: 'e2e4', status: 'started' })}\n`));
+    const updated = await nextMove;
+    expect(updated.gameId).toBe('new2');
+    expect(updated.moves).toEqual(['e2e4']);
+    expect(updated.status).toBe('ongoing');
+    await adapter.close();
+  });
+
+  test('waitForUpdate rejects immediately when signal is already aborted', async () => {
+    const adapter = new LichessBotAdapter({ token: 'tok', apiUrl: 'https://lichess.test' });
+    const ac = new AbortController();
+    const reason = new Error('already stopped');
+    ac.abort(reason);
+    await expect(adapter.waitForUpdate(ac.signal)).rejects.toBe(reason);
   });
 });

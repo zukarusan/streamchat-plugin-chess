@@ -15,6 +15,9 @@ export interface Config {
   lichessApiUrl: string;
   lichessOpponent: string;
   rematch: boolean;
+  chesscomAckTosRisk: boolean;
+  chesscomUserDataDir: string;
+  chesscomBaseUrl: string;
 }
 
 const TIME_CONTROLS = new Set<TimeControl>(['bullet', 'blitz', 'rapid']);
@@ -82,6 +85,14 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const rematchRaw = (env.LICHESS_REMATCH || '').trim().toLowerCase();
   const rematch = rematchRaw === 'true' || rematchRaw === '1';
 
+  const ackRaw = (env.CHESSCOM_ACK_TOS_RISK || '').trim().toLowerCase();
+  const chesscomAckTosRisk = ackRaw === 'true' || ackRaw === '1';
+  const chesscomUserDataDir = (env.CHESSCOM_USER_DATA_DIR || '.chesscom-profile').trim() || '.chesscom-profile';
+  const chesscomBaseUrl = normalizeHttpUrl(
+    'CHESSCOM_BASE_URL',
+    env.CHESSCOM_BASE_URL || 'https://www.chess.com',
+  );
+
   return {
     gatewayHttpUrl,
     chatPlatforms: parseCsv(env.CHAT_PLATFORMS),
@@ -95,5 +106,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     lichessApiUrl,
     lichessOpponent: (env.LICHESS_OPPONENT || '').trim(),
     rematch,
+    chesscomAckTosRisk,
+    chesscomUserDataDir,
+    chesscomBaseUrl,
   };
 }

@@ -206,82 +206,99 @@ export class GatewayClient {
     const abortSse = () => sseAbort.abort(signal?.reason);
     signal?.addEventListener('abort', abortSse, { once: true });
 
-    const buffered = new Map<string, ChatMessage[]>();
+    const buffered = new Map<string, ChatMessage[] | null>();
     let targetId: string | null = null;
-    const sseDone = new Promise<ChatMessage[] | null>((resolve) => {
-      void (async () => {
-        try {
-          const res = await this.fetchFn(`${this.baseUrl}/v1/chats/stream?event=recording`, {
-            method: 'GET',
-            headers: { Accept: 'text/event-stream' },
-            signal: sseAbort.signal,
-          });
-          if (!res.ok || !res.body) {
-            resolve(null);
-            return;
-          }
-          await readSseStream(
-            res.body,
-            (ev) => {
-              if (ev.event !== 'recording') return false;
-              let msg: ChatMessage;
-              try {
-                msg = JSON.parse(ev.data) as ChatMessage;
-              } catch {
-                return false;
-              }
-              const parsed = parseRecordingEvent(msg);
-              if (!parsed) {
-                const rawId = msg.meta?.recording_id || msg.id;
-                if (targetId && rawId === targetId) {
-                  // Payload missing or unparseable; trigger GET fallback immediately.
-                  resolve(null);
-                  return true;
-                }
-                return false;
-              }
-              if (targetId && parsed.id === targetId) {
-                resolve(parsed.messages);
-                return true;
-              }
-              buffered.set(parsed.id, parsed.messages);
-              return false;
-            },
-            sseAbort.signal,
-          );
-          resolve(null);
-        } catch {
-          resolve(null);
-        }
-      })();
-    });
+    let sseDone: Promise<ChatMessage[] | null> = Promise.resolve(null);
 
     try {
-      const rec = await this.startRecording(durationSeconds, filter, new Date(), signal);
+      let sseRes: Response | null = null;
+      try {
+        const res = await this.fetchFn(`${this.baseUrl}/v1/chats/stream?event=recording`, {
+          method: 'GET',
+          headers: { Accept: 'text/event-stream' },
+          signal: sseAbort.signal,
+        });
+        if (res.ok && res.body) {
+          sseRes = res;
+        }
+      } catch {
+        sseRes = null;
+      }
+
+      if (sseRes?.body) {
+        const body = sseRes.body;
+        sseDone = new Promise<ChatMessage[] | null>((resolve) => {
+          void (async () => {
+            try {
+              await readSseStream(
+                body,
+                (ev) => {
+                  if (ev.event !== 'recording') return false;
+                  let msg: ChatMessage;
+                  try {
+                    msg = JSON.parse(ev.data) as ChatMessage;
+                  } catch {
+                    return false;
+                  }
+                  const parsed = parseRecordingEvent(msg);
+                  if (!parsed) {
+                    const rawId = msg.meta?.recording_id || msg.id;
+                    if (!rawId) return false;
+                    if (targetId && rawId === targetId) {
+                      // Payload missing or unparseable; trigger GET fallback immediately.
+                      resolve(null);
+                      return true;
+                    }
+                    // Buffer sentinel so a malformed event before targetId skips straight to GET fallback.
+                    buffered.set(rawId, null);
+                    return false;
+                  }
+                  if (targetId && parsed.id === targetId) {
+                    resolve(parsed.messages);
+                    return true;
+                  }
+                  buffered.set(parsed.id, parsed.messages);
+                  return false;
+                },
+                sseAbort.signal,
+              );
+              resolve(null);
+            } catch {
+              resolve(null);
+            }
+          })();
+        });
+      }
+
+      // Omit start_at so the gateway uses its own clock (avoids client/server clock skew).
+      const rec = await this.startRecording(durationSeconds, filter, undefined, signal);
       if (rec.done) {
         return rec.messages ?? [];
       }
       targetId = rec.id;
 
-      const hit = buffered.get(rec.id);
-      if (hit) {
-        return hit;
-      }
-
-      const timeoutMs = durationSeconds * 1000 + this.fallbackGraceMs;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const fromSse = await Promise.race<ChatMessage[] | null>([
-        sseDone,
-        new Promise<null>((resolve) => {
-          timer = setTimeout(() => {
-            sseAbort.abort();
-            resolve(null);
-          }, timeoutMs);
-        }),
-      ]);
-      if (timer) clearTimeout(timer);
-      if (fromSse !== null) {
-        return fromSse;
+      if (buffered.has(rec.id)) {
+        const hit = buffered.get(rec.id);
+        if (hit !== null && hit !== undefined) {
+          return hit;
+        }
+        // Malformed sentinel buffered before POST returned -> fall through to GET fallback.
+      } else {
+        const timeoutMs = durationSeconds * 1000 + this.fallbackGraceMs;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const fromSse = await Promise.race<ChatMessage[] | null>([
+          sseDone,
+          new Promise<null>((resolve) => {
+            timer = setTimeout(() => {
+              sseAbort.abort();
+              resolve(null);
+            }, timeoutMs);
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+        if (fromSse !== null) {
+          return fromSse;
+        }
       }
 
       if (signal?.aborted) {

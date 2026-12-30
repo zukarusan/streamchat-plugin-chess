@@ -1,4 +1,4 @@
-import { ChessComStubAdapter } from './adapters/chesscom_stub.ts';
+import { ChessComAdapter } from './adapters/chesscom.ts';
 import { LichessBotAdapter } from './adapters/lichess.ts';
 import type { BoardAdapter } from './adapters/types.ts';
 import { loadConfig } from './config.ts';
@@ -7,7 +7,11 @@ import { GatewayClient } from './gateway.ts';
 
 function createAdapter(config: ReturnType<typeof loadConfig>): BoardAdapter {
   if (config.boardAdapter === 'chesscom') {
-    return new ChessComStubAdapter();
+    return new ChessComAdapter({
+      ackTosRisk: config.chesscomAckTosRisk,
+      userDataDir: config.chesscomUserDataDir,
+      baseUrl: config.chesscomBaseUrl,
+    });
   }
   return new LichessBotAdapter({
     token: config.lichessToken,

@@ -11,6 +11,9 @@ describe('loadConfig', () => {
     expect(cfg.timeControl).toBe('blitz');
     expect(cfg.boardAdapter).toBe('lichess');
     expect(cfg.rematch).toBe(false);
+    expect(cfg.chesscomAckTosRisk).toBe(false);
+    expect(cfg.chesscomUserDataDir).toBe('.chesscom-profile');
+    expect(cfg.chesscomBaseUrl).toBe('https://www.chess.com');
   });
 
   test('fails fast on invalid bounds, urls, or enums', () => {

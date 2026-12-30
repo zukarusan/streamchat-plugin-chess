@@ -2,9 +2,9 @@
 
 Community chess voting plugin consuming `streamchat-gateway` (`POST /v1/recordings`, `GET /v1/chats/stream?event=recording`, and `GET /v1/recordings/{id}`).
 
-- **Runtime:** TypeScript on Bun (`bun run`, `bun test`) + `chess.js` (`BSD-2-Clause`).
-- **Primary adapter:** Lichess official Bot API (free, officially supports bot/community play, zero browser automation).
-- **Secondary stub:** Chess.com adapter stub (`BOARD_ADAPTER=chesscom`) that fails immediately with an explicit ToS / Fair Play ban-risk warning.
+- **Runtime:** TypeScript on Bun (`bun run`, `bun test`) + `chess.js` (`BSD-2-Clause`) + optional `playwright` (`Apache-2.0`).
+- **Primary adapter:** Lichess official Bot API (recommended, free, officially supports bot/community play).
+- **Opt-in adapter:** Chess.com headed Playwright adapter (`BOARD_ADAPTER=chesscom` + `CHESSCOM_ACK_TOS_RISK=true`). High ToS / Fair Play ban risk — see [CAVEATS.md](CAVEATS.md).
 - **Scope:** Read-only MVP (no `POST /v1/admin/send` chat announcements yet).
 
 ## Quickstart
@@ -12,9 +12,21 @@ Community chess voting plugin consuming `streamchat-gateway` (`POST /v1/recordin
 ```sh
 bun install
 cp .env.example .env
+# Recommended: Lichess Bot API
 # Set LICHESS_TOKEN (and optionally LICHESS_OPPONENT, CHAT_PLATFORMS, CHAT_CHANNELS)
 bun start
 ```
+
+### Opt-in Chess.com (Headed Playwright)
+
+> **Warning:** Automating moves on Chess.com violates Chess.com Terms of Service and Fair Play policy and risks permanent account bans. Always runs in a visible headed browser (`headless: false`) with zero stealth plugins or CAPTCHA/anti-bot bypass.
+
+```sh
+bunx playwright install chromium
+BOARD_ADAPTER=chesscom CHESSCOM_ACK_TOS_RISK=true bun start
+```
+
+Log in manually inside the opened Chromium window (stored locally in `CHESSCOM_USER_DATA_DIR`, gitignored as `.chesscom-profile/`). If a login, verification, or CAPTCHA gate appears, the plugin aborts cleanly and asks you to complete it manually.
 
 ## Vote Rules
 
@@ -28,7 +40,7 @@ bun start
 
 ## Configuration
 
-See [`.env.example`](.env.example). Never commit secrets (`LICHESS_TOKEN`).
+See [`.env.example`](.env.example). Never commit secrets (`LICHESS_TOKEN`) or browser profile directories.
 
 | Env Var | Default | Notes |
 |---|---|---|
@@ -39,11 +51,14 @@ See [`.env.example`](.env.example). Never commit secrets (`LICHESS_TOKEN`).
 | `VOTE_MAX_SECONDS` | `10` | Inclusive maximum window seconds |
 | `VOTE_PREFIX` | `!move ` | Case-insensitive command prefix |
 | `MATCH_TIME_CONTROL` | `blitz` | `bullet`, `blitz`, or `rapid` |
-| `BOARD_ADAPTER` | `lichess` | `lichess` or `chesscom` (stub, throws ToS error) |
+| `BOARD_ADAPTER` | `lichess` | `lichess` or `chesscom` |
 | `LICHESS_TOKEN` | _(required for lichess)_ | Bot account API token |
 | `LICHESS_API_URL` | `https://lichess.org` | Override for self-hosted/test server |
 | `LICHESS_OPPONENT` | _(empty)_ | Username to challenge; empty accepts incoming standard challenges |
 | `LICHESS_REMATCH` | `false` | Set `true` to re-challenge the opponent after game over |
+| `CHESSCOM_ACK_TOS_RISK` | `false` | Must be `true` to enable Chess.com Playwright adapter |
+| `CHESSCOM_USER_DATA_DIR` | `.chesscom-profile` | Persistent Chromium profile directory (gitignored) |
+| `CHESSCOM_BASE_URL` | `https://www.chess.com` | Chess.com base URL |
 
 ## Required Gateway Config
 

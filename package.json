@@ -11,7 +11,8 @@
     "typecheck": "bunx tsc --noEmit"
   },
   "dependencies": {
-    "chess.js": "^1.4.0"
+    "chess.js": "^1.4.0",
+    "playwright": "^1.66.1"
   },
   "devDependencies": {
     "@types/bun": "^1.5.0",
