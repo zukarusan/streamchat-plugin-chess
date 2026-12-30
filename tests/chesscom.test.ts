@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, test } from 'bun:test';
 import type { BrowserContext } from 'playwright';
 import {
   CHESSCOM_TOS_ERROR,
@@ -140,14 +140,14 @@ describe('ChessComAdapter gameplay', () => {
     await adapter.close();
   });
 
-  test('clicks promotion piece for promotion UCI move on black orientation', async () => {
+  test('clicks promotion piece for promotion UCI move on white orientation', async () => {
     const clicks: Array<{ x: number; y: number }> = [];
     const promotions: string[] = [];
     const prePromo = ['b4', 'a5', 'b5', 'a4', 'b6', 'h5', 'bxc7', 'h4', 'cxd8=Q+'];
     const snaps = [
-      makeSnap({ orientation: 'black', sanMoves: prePromo.slice(0, 8) }),
-      makeSnap({ orientation: 'black', sanMoves: prePromo.slice(0, 8) }),
-      makeSnap({ orientation: 'black', sanMoves: prePromo }),
+      makeSnap({ orientation: 'white', sanMoves: prePromo.slice(0, 8) }),
+      makeSnap({ orientation: 'white', sanMoves: prePromo.slice(0, 8) }),
+      makeSnap({ orientation: 'white', sanMoves: prePromo }),
     ];
     let idx = 0;
 
@@ -176,8 +176,8 @@ describe('ChessComAdapter gameplay', () => {
     const after = await adapter.submitMove('c7d8q');
     expect(promotions).toEqual(['q']);
     expect(clicks).toEqual([
-      { x: 550, y: 650 }, // c7 on flipped board
-      { x: 450, y: 750 }, // d8 on flipped board
+      { x: 250, y: 150 }, // c7
+      { x: 350, y: 50 }, // d8
     ]);
     expect(after.lastMoveUci).toBe('c7d8q');
     await adapter.close();
@@ -896,5 +896,83 @@ describe('launchPersistentChessComContext & login:chesscom helper', () => {
     ac.abort();
     await promise;
     expect(mock.isClosed()).toBe(true);
+  });
+});
+
+import { mapGameOver, resetProfileLocks } from '../src/adapters/chesscom.ts';
+
+describe('mapGameOver', () => {
+  test('maps result text', () => {
+    expect(mapGameOver('White won by checkmate')).toEqual({ status: 'checkmate', winner: 'white' });
+    expect(mapGameOver('Black won by resignation')).toEqual({ status: 'resign', winner: 'black' });
+    expect(mapGameOver('White won on time')).toEqual({ status: 'timeout', winner: 'white' });
+    expect(mapGameOver('Draw by repetition').status).toBe('draw');
+    expect(mapGameOver('Game aborted').status).toBe('aborted');
+    expect(mapGameOver('???').status).toBe('aborted');
+  });
+});
+
+test('no Math.random in adapter click path', async () => {
+  const src = await Bun.file(new URL('../src/adapters/chesscom.ts', import.meta.url)).text();
+  expect(src.includes('Math.' + 'random')).toBe(false);
+});
+
+afterEach(resetProfileLocks);
+
+describe('ChessComAdapter lifecycle guards', () => {
+  const mk = (snaps: ChessComSnapshot[], extra: Record<string, unknown> = {}, clicks: number[] = []) => {
+    let i = 0;
+    return new ChessComAdapter({
+      ackTosRisk: true,
+      pollIntervalMs: 1,
+      confirmAttempts: 2,
+      launcher: async () => ({
+        page: {
+          url: () => 'https://www.chess.com/game/live/1',
+          goto: async () => {},
+          readSnapshot: async () => snaps[Math.min(i++, snaps.length - 1)]!,
+          boardBox: async () => ({ x: 0, y: 0, width: 800, height: 800 }),
+          clickAt: async () => {
+            clicks.push(1);
+          },
+          clickPromotion: async () => {},
+          clickRematch: async () => false,
+          ...extra,
+        } as never,
+        close: async () => {},
+      }),
+    });
+  };
+
+  test('rejects move when not our turn', async () => {
+    const a = mk([makeSnap({ orientation: 'black' })]);
+    await a.startMatch('blitz');
+    await expect(a.submitMove('e2e4')).rejects.toThrow('Not our turn');
+    await a.close();
+  });
+
+  test('reports move-not-applied and retries once after Escape', async () => {
+    let esc = 0;
+    const clicks: number[] = [];
+    const a = mk([makeSnap()], { pressEscape: async () => void esc++ }, clicks);
+    await a.startMatch('blitz');
+    await expect(a.submitMove('e2e4')).rejects.toThrow('move not applied');
+    expect(esc).toBe(1);
+    expect(clicks.length).toBe(4);
+    await a.close();
+  });
+
+  test('rematch returns null when declined or absent; second adapter on same profile fails', async () => {
+    const a = mk([makeSnap({ status: 'checkmate' })]);
+    await a.startMatch('blitz');
+    expect(await a.rematch()).toBeNull();
+    await expect(mk([makeSnap()]).startMatch('blitz')).rejects.toThrow('already in use');
+    await a.close();
+  });
+
+  test('missing time-control selector throws unsupported', async () => {
+    const a = mk([makeSnap()], { selectTimeControl: async () => false });
+    await expect(a.startMatch('rapid')).rejects.toThrow(ChessComUnsupportedError);
+    await a.close();
   });
 });
