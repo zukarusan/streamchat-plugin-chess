@@ -45,11 +45,14 @@ export class ChessComMoveNotAppliedError extends Error {
 }
 
 export class ChessComGameStartTimeoutError extends Error {
-  constructor(timeoutMs: number) {
-    super(`Chess.com game did not start within ${timeoutMs}ms (matchmaking timeout)`);
+  constructor(timeoutMs: number, url?: string, detail = '') {
+    const at = url ? ` at ${url}` : '';
+    super(`Chess.com game did not start within ${timeoutMs}ms (matchmaking timeout)${at}${detail}`);
     this.name = 'ChessComGameStartTimeoutError';
   }
 }
+
+export const LIVE_GAME_URL_RE = /\/game(\/live)?\/\d+/i;
 
 // Last verified: never on live site (spec pass only). Every entry is LIVE-CHECK.
 export const SELECTORS = {
@@ -556,31 +559,37 @@ async function defaultPlaywrightLauncher(
       await click(pwPage.getByRole('button', { name: /^play$/i }).first()).catch(() => false);
       return true;
     },
-    // LIVE-CHECK: chess.com live-game evidence (visible board plus clock or move list).
-    isGameLive: async () =>
-      pwPage.evaluate(
+    // LIVE-CHECK: chess.com live-game evidence (visible board plus live URL, move list, or in-game action button).
+    isGameLive: async () => {
+      const hasLiveUrl = LIVE_GAME_URL_RE.test(pwPage.url());
+      return pwPage.evaluate(
         (sel) => {
           const board = document.querySelector(sel.board) as HTMLElement | null;
           if (!board) return false;
           const boardRect = board.getBoundingClientRect();
           if (boardRect.width <= 0 || boardRect.height <= 0) return false;
-          const hasClock = Array.from(document.querySelectorAll(sel.clock)).some((el) => {
+          if (sel.hasLiveUrl) return true;
+          if (
+            document.querySelectorAll(sel.moveNodes).length > 0 ||
+            document.querySelectorAll(sel.moveNodesFallback).length > 0
+          ) {
+            return true;
+          }
+          return Array.from(document.querySelectorAll('button,[role=button]')).some((el) => {
+            const label = (el.textContent?.trim() || el.getAttribute('aria-label')?.trim() || '');
+            if (!/^(resign|abort|draw|offer draw)$/i.test(label)) return false;
             const r = (el as HTMLElement).getBoundingClientRect();
             return r.width > 0 && r.height > 0;
           });
-          if (hasClock) return true;
-          return (
-            document.querySelectorAll(sel.moveNodes).length > 0 ||
-            document.querySelectorAll(sel.moveNodesFallback).length > 0
-          );
         },
         {
           board: SELECTORS.board,
-          clock: SELECTORS.clock,
           moveNodes: SELECTORS.moveNodes,
           moveNodesFallback: SELECTORS.moveNodesFallback,
+          hasLiveUrl,
         },
-      ),
+      );
+    },
     dumpDiagnostics: async (dir: string) => {
       await pwPage.screenshot({ path: resolve(dir, 'screenshot.png') });
       const items = await pwPage.evaluate(() =>
@@ -697,6 +706,18 @@ export class ChessComAdapter implements BoardAdapter {
     return next;
   }
 
+  private async tryDumpDiagnostics(page: ChessComPage): Promise<string> {
+    if (!page.dumpDiagnostics) return '';
+    const dir = resolve(CHESSCOM_DEBUG_DIR);
+    try {
+      await mkdir(dir, { recursive: true });
+      await page.dumpDiagnostics(dir);
+      return `; diagnostics in ${dir}`;
+    } catch {
+      return '; diagnostics dump failed';
+    }
+  }
+
   private async waitForGameLive(
     page: ChessComPage,
     signal?: AbortSignal,
@@ -714,7 +735,8 @@ export class ChessComAdapter implements BoardAdapter {
         return next;
       }
       if (Date.now() >= deadline) {
-        throw new ChessComGameStartTimeoutError(this.startTimeoutMs);
+        const diag = await this.tryDumpDiagnostics(page);
+        throw new ChessComGameStartTimeoutError(this.startTimeoutMs, page.url(), diag);
       }
       await sleep(this.pollIntervalMs, signal);
     }
@@ -749,17 +771,7 @@ export class ChessComAdapter implements BoardAdapter {
         if (gate) {
           throw new ChessComGateError(gate);
         }
-        let diag = '';
-        if (page.dumpDiagnostics) {
-          const dir = resolve(CHESSCOM_DEBUG_DIR);
-          try {
-            await mkdir(dir, { recursive: true });
-            await page.dumpDiagnostics(dir);
-            diag = `; diagnostics in ${dir}`;
-          } catch {
-            diag = '; diagnostics dump failed';
-          }
-        }
+        const diag = await this.tryDumpDiagnostics(page);
         throw new ChessComUnsupportedError(
           `Chess.com time control "${_timeControl}" selector not found (SELECTORS.timeControl) at ${page.url()}${diag}`,
         );

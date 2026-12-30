@@ -7,6 +7,7 @@ import {
   ChessComGateError,
   ChessComUnsupportedError,
   FALLBACK_BROWSER_CHANNELS,
+  LIVE_GAME_URL_RE,
   buildLaunchOptions,
   detectGate,
   isMissingBrowserError,
@@ -1072,8 +1073,9 @@ describe('ChessComAdapter matchmaking live-game wait', () => {
     }
   });
 
-  test('startMatch throws ChessComGameStartTimeoutError on timeout and releases profile lock', async () => {
+  test('startMatch throws ChessComGameStartTimeoutError on timeout, dumps diagnostics, and releases profile lock', async () => {
     let closed = false;
+    let dumped = '';
     const launcher: ChessComLauncher = async () => ({
       page: {
         url: () => 'https://www.chess.com/play/online',
@@ -1084,6 +1086,9 @@ describe('ChessComAdapter matchmaking live-game wait', () => {
         clickPromotion: async () => {},
         clickRematch: async () => false,
         isGameLive: async () => false,
+        dumpDiagnostics: async (dir: string) => {
+          dumped = dir;
+        },
       },
       close: async () => {
         closed = true;
@@ -1097,7 +1102,16 @@ describe('ChessComAdapter matchmaking live-game wait', () => {
       startTimeoutMs: 15,
       launcher,
     });
-    await expect(adapter.startMatch('blitz')).rejects.toBeInstanceOf(ChessComGameStartTimeoutError);
+    let caught: unknown;
+    try {
+      await adapter.startMatch('blitz');
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(ChessComGameStartTimeoutError);
+    expect((caught as Error).message).toContain('https://www.chess.com/play/online');
+    expect((caught as Error).message).toContain('.chesscom-debug');
+    expect(dumped).toContain('.chesscom-debug');
     expect(closed).toBe(true);
 
     // Profile lock must be released so a second adapter can start on the same profile.
@@ -1109,6 +1123,15 @@ describe('ChessComAdapter matchmaking live-game wait', () => {
     const state = await second.startMatch('blitz');
     expect(state.gameId).toBe('123456');
     await second.close();
+  });
+
+  test('LIVE_GAME_URL_RE matches live game URLs and rejects lobby', () => {
+    expect(LIVE_GAME_URL_RE.test('https://www.chess.com/game/live/123456789')).toBe(true);
+    expect(LIVE_GAME_URL_RE.test('https://www.chess.com/game/123456789')).toBe(true);
+    expect(LIVE_GAME_URL_RE.test('https://www.chess.com/play/online')).toBe(false);
+    expect(new ChessComGameStartTimeoutError(5000).message).toBe(
+      'Chess.com game did not start within 5000ms (matchmaking timeout)',
+    );
   });
 
   test('late gate during matchmaking wait throws ChessComGateError', async () => {
