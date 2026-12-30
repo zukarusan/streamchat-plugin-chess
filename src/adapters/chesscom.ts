@@ -52,15 +52,95 @@ export interface ChessComContext {
   close(): Promise<void>;
 }
 
-export type ChessComLauncher = (userDataDir: string, options: { headless: false }) => Promise<ChessComContext>;
+export interface ChessComLaunchOptions {
+  headless: false;
+  executablePath?: string;
+  channel?: string;
+}
+
+export type ChessComLauncher = (userDataDir: string, options: ChessComLaunchOptions) => Promise<ChessComContext>;
 
 export interface ChessComAdapterOptions {
   ackTosRisk: boolean;
   userDataDir?: string;
   baseUrl?: string;
+  browserExecutable?: string;
+  browserChannel?: string;
+  autoInstallBrowser?: boolean;
+  installBrowser?: (signal?: AbortSignal) => Promise<void>;
   launcher?: ChessComLauncher;
   pollIntervalMs?: number;
   confirmAttempts?: number;
+}
+
+const MISSING_BROWSER_PATTERNS = [
+  "executable doesn't exist",
+  'looks like playwright was just installed',
+  'please run the following command to download new browsers',
+] as const;
+
+export function isMissingBrowserError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return MISSING_BROWSER_PATTERNS.some((pattern) => msg.includes(pattern));
+}
+
+export function buildLaunchOptions(opts: {
+  browserExecutable?: string;
+  browserChannel?: string;
+} = {}): ChessComLaunchOptions {
+  const executablePath = opts.browserExecutable?.trim() || '';
+  const channel = opts.browserChannel?.trim() || '';
+  if (executablePath && channel) {
+    throw new Error('Cannot set both browserExecutable and browserChannel');
+  }
+  const launchOpts: ChessComLaunchOptions = { headless: false };
+  if (executablePath) {
+    launchOpts.executablePath = executablePath;
+  }
+  if (channel) {
+    launchOpts.channel = channel;
+  }
+  return launchOpts;
+}
+
+export function missingBrowserHelpMessage(originalErr: unknown): string {
+  const raw = originalErr instanceof Error ? originalErr.message : String(originalErr);
+  const cause = raw.split(/\r?\n/)[0]?.trim() || 'Chromium executable not found';
+  return (
+    `Chess.com Playwright browser missing (${cause}). ` +
+    `Fix via one of: ` +
+    `run \`bun run setup:browser\`, ` +
+    `set CHESSCOM_AUTO_INSTALL_BROWSER=true, ` +
+    `set CHESSCOM_BROWSER_CHANNEL=chrome|msedge, or ` +
+    `set CHESSCOM_BROWSER_EXECUTABLE=<path-to-browser>.`
+  );
+}
+
+async function defaultInstallBrowser(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+  }
+  const proc = Bun.spawn([process.execPath, 'x', 'playwright', 'install', 'chromium'], {
+    stdin: 'ignore',
+    stdout: 'inherit',
+    stderr: 'inherit',
+  });
+  const onAbort = () => {
+    proc.kill();
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  let exitCode: number;
+  try {
+    exitCode = await proc.exited;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+  }
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+  }
+  if (exitCode !== 0) {
+    throw new Error(`Playwright browser install exited with code ${exitCode}`);
+  }
 }
 
 const GATE_URL_RE = /\/(login|signin|register|challenge|captcha)(?:$|[/?#_-])/i;
@@ -162,12 +242,10 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 // shortcut: Chess.com web DOM selectors are undocumented and brittle; verify against live board UI.
 async function defaultPlaywrightLauncher(
   userDataDir: string,
-  options: { headless: false },
+  options: ChessComLaunchOptions,
 ): Promise<ChessComContext> {
   const { chromium } = await import('playwright');
-  const ctx = await chromium.launchPersistentContext(userDataDir, {
-    headless: options.headless,
-  });
+  const ctx = await chromium.launchPersistentContext(userDataDir, options);
   const pwPage = ctx.pages()[0] ?? (await ctx.newPage());
 
   const page: ChessComPage = {
@@ -252,6 +330,10 @@ export class ChessComAdapter implements BoardAdapter {
   readonly name = 'chesscom';
   private readonly userDataDir: string;
   private readonly baseUrl: string;
+  private readonly browserExecutable: string;
+  private readonly browserChannel: string;
+  private readonly autoInstallBrowser: boolean;
+  private readonly installBrowser: (signal?: AbortSignal) => Promise<void>;
   private readonly launcher: ChessComLauncher;
   private readonly pollIntervalMs: number;
   private readonly confirmAttempts: number;
@@ -259,6 +341,7 @@ export class ChessComAdapter implements BoardAdapter {
   private ctx: ChessComContext | null = null;
   private state: GameState | null = null;
   private lastUrl = '';
+  private installAttempted = false;
 
   constructor(opts: ChessComAdapterOptions) {
     if (!opts.ackTosRisk) {
@@ -266,9 +349,57 @@ export class ChessComAdapter implements BoardAdapter {
     }
     this.userDataDir = (opts.userDataDir || '.chesscom-profile').trim();
     this.baseUrl = (opts.baseUrl || 'https://www.chess.com').replace(/\/+$/, '');
+    this.browserExecutable = (opts.browserExecutable || '').trim();
+    this.browserChannel = (opts.browserChannel || '').trim();
+    if (this.browserExecutable && this.browserChannel) {
+      throw new Error('Cannot set both browserExecutable and browserChannel');
+    }
+    this.autoInstallBrowser = Boolean(opts.autoInstallBrowser);
+    this.installBrowser = opts.installBrowser ?? defaultInstallBrowser;
     this.launcher = opts.launcher ?? defaultPlaywrightLauncher;
     this.pollIntervalMs = opts.pollIntervalMs ?? 500;
     this.confirmAttempts = opts.confirmAttempts ?? 10;
+  }
+
+  private async launchContext(signal?: AbortSignal): Promise<ChessComContext> {
+    const launchOptions = buildLaunchOptions({
+      browserExecutable: this.browserExecutable,
+      browserChannel: this.browserChannel,
+    });
+    try {
+      return await this.launcher(this.userDataDir, launchOptions);
+    } catch (err) {
+      if (!isMissingBrowserError(err)) {
+        throw err;
+      }
+      if (
+        this.autoInstallBrowser &&
+        !this.browserExecutable &&
+        !this.browserChannel &&
+        !this.installAttempted
+      ) {
+        if (signal?.aborted) {
+          throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+        }
+        this.installAttempted = true;
+        console.log(
+          "[chess] Playwright Chromium missing; installing via 'bun x playwright install chromium'...",
+        );
+        await this.installBrowser(signal);
+        if (signal?.aborted) {
+          throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+        }
+        try {
+          return await this.launcher(this.userDataDir, launchOptions);
+        } catch (retryErr) {
+          if (isMissingBrowserError(retryErr)) {
+            throw new Error(missingBrowserHelpMessage(retryErr));
+          }
+          throw retryErr;
+        }
+      }
+      throw new Error(missingBrowserHelpMessage(err));
+    }
   }
 
   private async readVerifiedState(page: ChessComPage): Promise<GameState> {
@@ -294,7 +425,7 @@ export class ChessComAdapter implements BoardAdapter {
       throw signal.reason ?? new DOMException('Aborted', 'AbortError');
     }
     // Always headed (headless: false); never stealth or bypass anti-bot controls.
-    this.ctx = await this.launcher(this.userDataDir, { headless: false });
+    this.ctx = await this.launchContext(signal);
     if (signal?.aborted) {
       await this.close();
       throw signal.reason ?? new DOMException('Aborted', 'AbortError');

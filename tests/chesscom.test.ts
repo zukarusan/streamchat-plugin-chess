@@ -4,8 +4,11 @@ import {
   ChessComAdapter,
   ChessComGateError,
   ChessComUnsupportedError,
+  buildLaunchOptions,
   detectGate,
+  isMissingBrowserError,
   squareToCoords,
+  type ChessComLaunchOptions,
   type ChessComLauncher,
   type ChessComSnapshot,
 } from '../src/adapters/chesscom.ts';
@@ -191,5 +194,274 @@ describe('ChessComAdapter gameplay', () => {
     await expect(adapter.waitForUpdate(ac.signal)).rejects.toThrow('stop');
     await adapter.close();
     expect(closed).toBe(true);
+  });
+});
+
+function makeOkContext(url = 'https://www.chess.com/game/live/123456') {
+  return {
+    page: {
+      url: () => url,
+      goto: async () => {},
+      readSnapshot: async () => makeSnap({ url }),
+      boardBox: async () => null,
+      clickAt: async () => {},
+      clickPromotion: async () => {},
+      clickRematch: async () => false,
+    },
+    close: async () => {},
+  };
+}
+
+describe('ChessComAdapter browser config & auto-install', () => {
+  test('buildLaunchOptions preserves headless: false and applies executablePath or channel', () => {
+    expect(buildLaunchOptions({})).toEqual({ headless: false });
+    expect(
+      buildLaunchOptions({
+        browserExecutable: '  /opt/chrome/chrome  ',
+      }),
+    ).toEqual({ headless: false, executablePath: '/opt/chrome/chrome' });
+    expect(
+      buildLaunchOptions({
+        browserChannel: ' chrome ',
+      }),
+    ).toEqual({ headless: false, channel: 'chrome' });
+    expect(() =>
+      buildLaunchOptions({
+        browserExecutable: '/opt/chrome/chrome',
+        browserChannel: 'chrome',
+      }),
+    ).toThrow('Cannot set both browserExecutable and browserChannel');
+  });
+
+  test('ChessComAdapter constructor rejects both browserExecutable and browserChannel', () => {
+    expect(
+      () =>
+        new ChessComAdapter({
+          ackTosRisk: true,
+          browserExecutable: '/usr/bin/chromium',
+          browserChannel: 'chrome',
+        }),
+    ).toThrow('Cannot set both browserExecutable and browserChannel');
+  });
+
+  test('isMissingBrowserError matches Playwright missing-browser messages and ignores others', () => {
+    const winMsg =
+      "browserType.launchPersistentContext: Executable doesn't exist at C:\\Users\\test\\ms-playwright\\chromium\\chrome.exe\n" +
+      '╔═════════════════════════════════════════════════════════════════════════╗\n' +
+      '║ Looks like Playwright was just installed or updated.                    ║\n' +
+      '║ Please run the following command to download new browsers:              ║\n' +
+      '║     bunx playwright install                                             ║';
+    const linuxMsg =
+      "browserType.launchPersistentContext: Executable doesn't exist at /root/.cache/ms-playwright/chromium-1234/chrome-linux/chrome";
+
+    expect(isMissingBrowserError(new Error(winMsg))).toBe(true);
+    expect(isMissingBrowserError(new Error(linuxMsg))).toBe(true);
+    expect(
+      isMissingBrowserError('LOOKS LIKE PLAYWRIGHT WAS JUST INSTALLED'),
+    ).toBe(true);
+    expect(
+      isMissingBrowserError('Please run the following command to download new browsers:'),
+    ).toBe(true);
+    expect(isMissingBrowserError(new Error('Target page, context or browser has been closed'))).toBe(
+      false,
+    );
+    expect(isMissingBrowserError(new Error('ECONNREFUSED'))).toBe(false);
+  });
+
+  test('throws actionable help message without calling installBrowser when autoInstallBrowser is false', async () => {
+    let installCalls = 0;
+    const missingErr = new Error(
+      "browserType.launchPersistentContext: Executable doesn't exist at /missing/chrome\nLooks like Playwright was just installed or updated.\nPlease run the following command to download new browsers:",
+    );
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      autoInstallBrowser: false,
+      installBrowser: async () => {
+        installCalls += 1;
+      },
+      launcher: async () => {
+        throw missingErr;
+      },
+    });
+
+    let caught: Error | undefined;
+    try {
+      await adapter.startMatch('blitz');
+    } catch (err) {
+      caught = err as Error;
+    }
+
+    expect(installCalls).toBe(0);
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught?.message).toContain('CHESSCOM_BROWSER_EXECUTABLE');
+    expect(caught?.message).toContain('CHESSCOM_BROWSER_CHANNEL=chrome|msedge');
+    expect(caught?.message).toContain('CHESSCOM_AUTO_INSTALL_BROWSER=true');
+    expect(caught?.message).toContain('bun run setup:browser');
+  });
+
+  test('calls installBrowser once and succeeds on retry when autoInstallBrowser is true', async () => {
+    let installCalls = 0;
+    let launchCalls = 0;
+    const seenOpts: ChessComLaunchOptions[] = [];
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      autoInstallBrowser: true,
+      installBrowser: async () => {
+        installCalls += 1;
+      },
+      launcher: async (_dir, opts) => {
+        launchCalls += 1;
+        seenOpts.push(opts);
+        if (launchCalls === 1) {
+          throw new Error("Executable doesn't exist at /missing/chrome");
+        }
+        return makeOkContext();
+      },
+    });
+
+    const state = await adapter.startMatch('blitz');
+    expect(installCalls).toBe(1);
+    expect(launchCalls).toBe(2);
+    expect(seenOpts).toEqual([{ headless: false }, { headless: false }]);
+    expect(state.gameId).toBe('123456');
+    await adapter.close();
+  });
+
+  test('does not auto-install when retry still fails with missing browser', async () => {
+    let installCalls = 0;
+    let launchCalls = 0;
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      autoInstallBrowser: true,
+      installBrowser: async () => {
+        installCalls += 1;
+      },
+      launcher: async () => {
+        launchCalls += 1;
+        throw new Error("Executable doesn't exist at /still/missing/chrome");
+      },
+    });
+
+    await expect(adapter.startMatch('blitz')).rejects.toThrow('bun run setup:browser');
+    expect(installCalls).toBe(1);
+    expect(launchCalls).toBe(2);
+  });
+
+  test('does not call installBrowser when explicit browserExecutable or browserChannel is set', async () => {
+    let installCalls = 0;
+    const seenExecOpts: ChessComLaunchOptions[] = [];
+    const execAdapter = new ChessComAdapter({
+      ackTosRisk: true,
+      browserExecutable: '/custom/missing/chrome',
+      autoInstallBrowser: true,
+      installBrowser: async () => {
+        installCalls += 1;
+      },
+      launcher: async (_dir, opts) => {
+        seenExecOpts.push(opts);
+        throw new Error("Executable doesn't exist at /custom/missing/chrome");
+      },
+    });
+
+    await expect(execAdapter.startMatch('blitz')).rejects.toThrow('CHESSCOM_BROWSER_EXECUTABLE');
+    expect(installCalls).toBe(0);
+    expect(seenExecOpts).toEqual([{ headless: false, executablePath: '/custom/missing/chrome' }]);
+
+    const seenChannelOpts: ChessComLaunchOptions[] = [];
+    const channelAdapter = new ChessComAdapter({
+      ackTosRisk: true,
+      browserChannel: 'msedge',
+      autoInstallBrowser: true,
+      installBrowser: async () => {
+        installCalls += 1;
+      },
+      launcher: async (_dir, opts) => {
+        seenChannelOpts.push(opts);
+        throw new Error("Executable doesn't exist for channel msedge");
+      },
+    });
+
+    await expect(channelAdapter.startMatch('blitz')).rejects.toThrow(
+      'CHESSCOM_BROWSER_CHANNEL=chrome|msedge',
+    );
+    expect(installCalls).toBe(0);
+    expect(seenChannelOpts).toEqual([{ headless: false, channel: 'msedge' }]);
+  });
+
+  test('rethrows non-missing-browser error untouched without calling installBrowser', async () => {
+    let installCalls = 0;
+    const otherErr = new Error('EACCES: profile directory locked');
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      autoInstallBrowser: true,
+      installBrowser: async () => {
+        installCalls += 1;
+      },
+      launcher: async () => {
+        throw otherErr;
+      },
+    });
+
+    await expect(adapter.startMatch('blitz')).rejects.toBe(otherErr);
+    expect(installCalls).toBe(0);
+  });
+
+  test('cancels cleanly with AbortError when aborted before or during installBrowser and skips retry launch', async () => {
+    // Aborted before installBrowser is invoked (during initial failing launch)
+    const acBefore = new AbortController();
+    let installBeforeCalls = 0;
+    let launchBeforeCalls = 0;
+    const beforeAdapter = new ChessComAdapter({
+      ackTosRisk: true,
+      autoInstallBrowser: true,
+      installBrowser: async () => {
+        installBeforeCalls += 1;
+      },
+      launcher: async () => {
+        launchBeforeCalls += 1;
+        acBefore.abort();
+        throw new Error("Executable doesn't exist at /missing/chrome");
+      },
+    });
+
+    let beforeErr: unknown;
+    try {
+      await beforeAdapter.startMatch('blitz', acBefore.signal);
+    } catch (err) {
+      beforeErr = err;
+    }
+    expect(beforeErr).toBeInstanceOf(Error);
+    expect((beforeErr as Error).name).toBe('AbortError');
+    expect(installBeforeCalls).toBe(0);
+    expect(launchBeforeCalls).toBe(1);
+
+    // Aborted during installBrowser execution
+    const acDuring = new AbortController();
+    let installDuringCalls = 0;
+    let launchDuringCalls = 0;
+    const duringAdapter = new ChessComAdapter({
+      ackTosRisk: true,
+      autoInstallBrowser: true,
+      installBrowser: async (sig) => {
+        installDuringCalls += 1;
+        expect(sig).toBe(acDuring.signal);
+        acDuring.abort();
+      },
+      launcher: async () => {
+        launchDuringCalls += 1;
+        throw new Error("Executable doesn't exist at /missing/chrome");
+      },
+    });
+
+    let duringErr: unknown;
+    try {
+      await duringAdapter.startMatch('blitz', acDuring.signal);
+    } catch (err) {
+      duringErr = err;
+    }
+    expect(duringErr).toBeInstanceOf(Error);
+    expect((duringErr as Error).name).toBe('AbortError');
+    expect(installDuringCalls).toBe(1);
+    expect(launchDuringCalls).toBe(1);
   });
 });

@@ -18,6 +18,9 @@ export interface Config {
   chesscomAckTosRisk: boolean;
   chesscomUserDataDir: string;
   chesscomBaseUrl: string;
+  chesscomBrowserExecutable: string;
+  chesscomBrowserChannel: string;
+  chesscomAutoInstallBrowser: boolean;
   controlHost: string;
   controlPort: number | null;
   controlToken: string;
@@ -124,6 +127,13 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     'CHESSCOM_BASE_URL',
     env.CHESSCOM_BASE_URL || 'https://www.chess.com',
   );
+  const chesscomBrowserExecutable = (env.CHESSCOM_BROWSER_EXECUTABLE || '').trim();
+  const chesscomBrowserChannel = (env.CHESSCOM_BROWSER_CHANNEL || '').trim();
+  if (chesscomBrowserExecutable && chesscomBrowserChannel) {
+    throw new Error('Cannot set both CHESSCOM_BROWSER_EXECUTABLE and CHESSCOM_BROWSER_CHANNEL');
+  }
+  const autoInstallRaw = (env.CHESSCOM_AUTO_INSTALL_BROWSER || '').trim().toLowerCase();
+  const chesscomAutoInstallBrowser = autoInstallRaw === 'true' || autoInstallRaw === '1';
 
   const controlHost = validateControlHost(
     env.PLUGIN_CONTROL_HOST !== undefined && env.PLUGIN_CONTROL_HOST.trim() !== ''
@@ -153,6 +163,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     chesscomAckTosRisk,
     chesscomUserDataDir,
     chesscomBaseUrl,
+    chesscomBrowserExecutable,
+    chesscomBrowserChannel,
+    chesscomAutoInstallBrowser,
     controlHost,
     controlPort,
     controlToken,
