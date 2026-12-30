@@ -1,7 +1,10 @@
 # Caveats & Known Limitations
 
-- **Scaffold only:** MVP implementation in progress on `feat/plugin-chess-mvp`.
-- **Chess.com adapter:** Intentionally stubbed; automated browser play (Playwright/Puppeteer) on standard Chess.com accounts violates ToS/Fair Play and risks permanent bans. Use the Lichess Bot API adapter for live play.
-- **Lichess Bot token:** Live play requires a dedicated Lichess bot account token (`LICHESS_TOKEN`) via environment variable; standard human accounts cannot use the Bot API until upgraded.
-- **Gateway in-memory limits:** `streamchat-gateway` caps in-memory recordings at `100` entries and may drop SSE events if consumers fall behind (`Hub.Dropped()`). Consume recording completions promptly and use `GET /v1/recordings/{id}` fallback if needed.
-- **Read-only MVP:** Optional `POST /v1/admin/send` chat announcements are deferred out of MVP.
+- **Chess.com ToS / Fair Play ban risk:** Automating moves on Chess.com via Playwright violates Chess.com Terms of Service and Fair Play policy and risks permanent account bans. The adapter is strictly opt-in (`BOARD_ADAPTER=chesscom` + `CHESSCOM_ACK_TOS_RISK=true`). Prefer the official Lichess Bot API (`BOARD_ADAPTER=lichess`).
+- **Headed browser & no anti-bot bypass:** `ChessComAdapter` always launches Chromium with `headless: false` and a persistent user profile (`CHESSCOM_USER_DATA_DIR`, default `.chesscom-profile/`, gitignored). Zero stealth plugins, anti-bot evasion, or CAPTCHA bypass are included. On login/verification/CAPTCHA gates, the adapter aborts cleanly (`ChessComGateError`) for manual resolution. Run `bunx playwright install chromium` before live use.
+- **Brittle Chess.com DOM selectors:** `ChessComAdapter` relies on undocumented Chess.com web selectors (`shortcut:` in `src/adapters/chesscom.ts`) that may break on UI updates; verify against the live board before streaming.
+- **Lichess Bot token:** Live play requires a dedicated Lichess bot account token (`LICHESS_TOKEN`) via environment variable. Standard human accounts cannot use the Bot API until upgraded. Never commit `.env` or tokens.
+- **No Lichess stream reconnect backoff:** `LichessBotAdapter` uses a single NDJSON game stream without automatic reconnect backoff (`shortcut:` in `src/adapters/lichess.ts`). Unexpected EOF while a game is ongoing rejects pending waiters rather than hanging. Upgrade before unattended multi-match sessions.
+- **Per-window SSE stream:** `GatewayClient.recordWindow` opens one `GET /v1/chats/stream?event=recording` connection per vote window (`shortcut:` in `src/gateway.ts`). Upgrade to a shared reconnecting stream if running multiple concurrent matches.
+- **Gateway in-memory limits & `publish_filter`:** `streamchat-gateway` caps in-memory recordings at `100` entries and may drop SSE events if consumers fall behind (`Hub.Dropped()`). If `hub.publish_filter` excludes `event: recording`, the plugin falls back to polling `GET /v1/recordings/{id}`.
+- **Read-only MVP:** Optional `POST /v1/admin/send` chat announcements and OBS overlay HTTP server are deferred out of MVP. Use the logged Lichess/Chess.com game URL (`previewUrl()`) directly for display.

@@ -1,0 +1,17 @@
+{
+  "id": "streamchat-plugin-chess",
+  "name": "Streamchat Chess",
+  "version": "0.1.0",
+  "description": "Community chess move voting plugin for streamchat-gateway (read-only MVP).",
+  "runtime": "bun",
+  "entry": "src/index.ts",
+  "gateway": {
+    "endpoints": [
+      "POST /v1/recordings",
+      "GET /v1/chats/stream?event=recording",
+      "GET /v1/recordings/{id}"
+    ],
+    "required_events": ["chat", "recording"]
+  },
+  "adapters": ["lichess", "chesscom"]
+}

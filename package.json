@@ -1,0 +1,21 @@
+{
+  "name": "streamchat-plugin-chess",
+  "version": "0.1.0",
+  "description": "Community chess voting plugin consuming streamchat-gateway",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "start": "bun run src/index.ts",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit"
+  },
+  "dependencies": {
+    "chess.js": "^1.4.0",
+    "playwright": "^1.66.1"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "typescript": "^7.1.2"
+  }
+}

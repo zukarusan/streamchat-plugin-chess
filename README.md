@@ -1,7 +1,72 @@
 # streamchat-plugin-chess
 
-Community chess voting plugin consuming `streamchat-gateway` (`POST /v1/recordings`, SSE `event=recording`).
+Community chess voting plugin consuming `streamchat-gateway` (`POST /v1/recordings`, `GET /v1/chats/stream?event=recording`, and `GET /v1/recordings/{id}`).
 
-- **Primary adapter:** Lichess official Bot API (free, officially supports bot/community play).
-- **Secondary stub:** Chess.com adapter interface stub (no Playwright/browser automation enabled by default due to ToS/Fair Play ban risk).
-- **Stack:** TypeScript / Bun + `chess.js` (read-only MVP).
+- **Runtime:** TypeScript on Bun (`bun run`, `bun test`) + `chess.js` (`BSD-2-Clause`) + optional `playwright` (`Apache-2.0`).
+- **Primary adapter:** Lichess official Bot API (recommended, free, officially supports bot/community play).
+- **Opt-in adapter:** Chess.com headed Playwright adapter (`BOARD_ADAPTER=chesscom` + `CHESSCOM_ACK_TOS_RISK=true`). High ToS / Fair Play ban risk — see [CAVEATS.md](CAVEATS.md).
+- **Scope:** Read-only MVP (no `POST /v1/admin/send` chat announcements yet).
+
+## Quickstart
+
+```sh
+bun install
+cp .env.example .env
+# Recommended: Lichess Bot API
+# Set LICHESS_TOKEN (and optionally LICHESS_OPPONENT, CHAT_PLATFORMS, CHAT_CHANNELS)
+bun start
+```
+
+### Opt-in Chess.com (Headed Playwright)
+
+> **Warning:** Automating moves on Chess.com violates Chess.com Terms of Service and Fair Play policy and risks permanent account bans. Always runs in a visible headed browser (`headless: false`) with zero stealth plugins or CAPTCHA/anti-bot bypass.
+
+```sh
+bunx playwright install chromium
+BOARD_ADAPTER=chesscom CHESSCOM_ACK_TOS_RISK=true bun start
+```
+
+Log in manually inside the opened Chromium window (stored locally in `CHESSCOM_USER_DATA_DIR`, gitignored as `.chesscom-profile/`). If a login, verification, or CAPTCHA gate appears, the plugin aborts cleanly and asks you to complete it manually.
+
+## Vote Rules
+
+- Command prefix: `!move ` (configurable via `VOTE_PREFIX`, case-insensitive, single trimmed move token).
+- Legal moves only: validated locally via `chess.js` against the live FEN (SAN and UCI accepted).
+- Deduplication: `(platform, user_id || username.toLowerCase())` per vote window, **latest valid vote wins**.
+- Tie-break: **earliest** surviving vote (timestamp, then arrival order).
+- Window duration: uniform random integer in `[VOTE_MIN_SECONDS, VOTE_MAX_SECONDS]` (default `3`–`10` seconds).
+- Empty window (0 valid legal votes): retries with a new random window.
+- Match time control default: `blitz` (`bullet`, `blitz`, `rapid`).
+
+## Configuration
+
+See [`.env.example`](.env.example). Never commit secrets (`LICHESS_TOKEN`) or browser profile directories.
+
+| Env Var | Default | Notes |
+|---|---|---|
+| `GATEWAY_HTTP_URL` | `http://127.0.0.1:8080` | `streamchat-gateway` HTTP base URL |
+| `CHAT_PLATFORMS` | _(all)_ | Comma-separated filter (e.g. `twitch,youtube,kick`) |
+| `CHAT_CHANNELS` | _(all)_ | Comma-separated channel filter |
+| `VOTE_MIN_SECONDS` | `3` | Inclusive minimum window seconds |
+| `VOTE_MAX_SECONDS` | `10` | Inclusive maximum window seconds |
+| `VOTE_PREFIX` | `!move ` | Case-insensitive command prefix |
+| `MATCH_TIME_CONTROL` | `blitz` | `bullet`, `blitz`, or `rapid` |
+| `BOARD_ADAPTER` | `lichess` | `lichess` or `chesscom` |
+| `LICHESS_TOKEN` | _(required for lichess)_ | Bot account API token |
+| `LICHESS_API_URL` | `https://lichess.org` | Override for self-hosted/test server |
+| `LICHESS_OPPONENT` | _(empty)_ | Username to challenge; empty accepts incoming standard challenges |
+| `LICHESS_REMATCH` | `false` | Set `true` to re-challenge the opponent after game over |
+| `CHESSCOM_ACK_TOS_RISK` | `false` | Must be `true` to enable Chess.com Playwright adapter |
+| `CHESSCOM_USER_DATA_DIR` | `.chesscom-profile` | Persistent Chromium profile directory (gitignored) |
+| `CHESSCOM_BASE_URL` | `https://www.chess.com` | Chess.com base URL |
+
+## Required Gateway Config
+
+If `hub.publish_filter` is configured on `streamchat-gateway`, it **must** allow `event: recording` or the plugin will fall back to polling `GET /v1/recordings/{id}` after each window.
+
+## Verification
+
+```sh
+bun test
+bunx tsc --noEmit
+```
