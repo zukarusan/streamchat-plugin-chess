@@ -684,7 +684,11 @@ export class ChessComAdapter implements BoardAdapter {
       throw new ChessComGateError(gate);
     }
 
-    const box = await page.boardBox();
+    let box = await page.boardBox();
+    for (let i = 1; !box && i < this.confirmAttempts; i++) {
+      await sleep(this.pollIntervalMs, signal);
+      box = await page.boardBox();
+    }
     if (!box) {
       throw new ChessComBoardError(page.url());
     }
