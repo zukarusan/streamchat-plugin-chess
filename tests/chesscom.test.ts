@@ -45,7 +45,28 @@ describe('ChessComAdapter safety gates', () => {
     expect(detectGate(makeSnap({ url: 'https://www.chess.com/login_and_go' }))).toBeTruthy();
     expect(detectGate(makeSnap({ hasCaptchaFrame: true }))).toContain('CAPTCHA');
     expect(detectGate(makeSnap({ bodyText: 'Please verify you are human' }))).toContain('anti-bot');
+    expect(detectGate(makeSnap({ url: 'https://www.chess.com/play/online?__cf_chl_rt_tk=abc' }))).toContain('Cloudflare');
+    expect(detectGate(makeSnap({ url: 'https://www.chess.com/cdn-cgi/challenge-platform/x' }))).toContain('Cloudflare');
     expect(detectGate(makeSnap())).toBeNull();
+  });
+
+  test('reports gate when time control selector fails behind a late challenge', async () => {
+    let n = 0;
+    const launcher: ChessComLauncher = async () => ({
+      page: {
+        url: () => 'https://www.chess.com/play/online',
+        goto: async () => {},
+        readSnapshot: async () => makeSnap(n++ === 0 ? {} : { url: 'https://www.chess.com/play/online?__cf_chl_rt_tk=z' }),
+        boardBox: async () => null,
+        clickAt: async () => {},
+        clickPromotion: async () => {},
+        clickRematch: async () => false,
+        selectTimeControl: async () => false,
+      },
+      close: async () => {},
+    });
+    const adapter = new ChessComAdapter({ ackTosRisk: true, launcher });
+    await expect(adapter.startMatch('blitz')).rejects.toBeInstanceOf(ChessComGateError);
   });
 
   test('throws ChessComGateError on startMatch when gated and never bypasses', async () => {

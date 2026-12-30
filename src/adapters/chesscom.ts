@@ -15,7 +15,7 @@ export class ChessComUnsupportedError extends Error {
 export class ChessComGateError extends Error {
   constructor(reason: string) {
     super(
-      `Chess.com session requires manual action (${reason}). Run \`bun run login:chesscom\` to complete login or verification manually in a persistent browser window, close it when done, then restart.`,
+      `Chess.com session requires manual action (${reason}). Run \`bun run login:chesscom\` to complete login or verification manually in a persistent browser window, close it when done, then restart. For a Cloudflare check, complete it manually in the headed window (persistent profile CHESSCOM_USER_DATA_DIR), then re-run; it is never automated or bypassed.`,
     );
     this.name = 'ChessComGateError';
   }
@@ -236,11 +236,15 @@ async function defaultInstallBrowser(signal?: AbortSignal): Promise<void> {
 }
 
 const GATE_URL_RE = /\/(login|signin|register|challenge|captcha)(?:$|[/?#_-])/i;
+const CF_URL_RE = /(__cf_chl|cdn-cgi\/challenge)/i;
 const GATE_TEXT_RE = /(verify you are human|checking your browser|just a moment\.\.\.|complete the captcha|security check)/i;
 const CAPTCHA_FRAME_RE = /(recaptcha|hcaptcha|turnstile|cf-challenge|captcha)/i;
 const SQUARE_RE = /^[a-h][1-8]$/;
 
 export function detectGate(snapshot: Pick<ChessComSnapshot, 'url' | 'bodyText' | 'hasCaptchaFrame'>): string | null {
+  if (CF_URL_RE.test(snapshot.url)) {
+    return 'Cloudflare verification challenge';
+  }
   if (GATE_URL_RE.test(snapshot.url)) {
     return `redirected to ${snapshot.url}`;
   }
@@ -623,6 +627,10 @@ export class ChessComAdapter implements BoardAdapter {
       await page.goto(`${this.baseUrl}/play/online`);
       const first = await this.readVerifiedState(page);
       if (page.selectTimeControl && !(await page.selectTimeControl(_timeControl))) {
+        const gate = detectGate(await page.readSnapshot());
+        if (gate) {
+          throw new ChessComGateError(gate);
+        }
         throw new ChessComUnsupportedError(
           `Chess.com time control "${_timeControl}" selector not found (SELECTORS.timeControl) at ${page.url()}`,
         );
