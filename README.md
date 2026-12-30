@@ -22,9 +22,11 @@ bun start
 > **Warning:** Automating moves on Chess.com violates Chess.com Terms of Service and Fair Play policy and risks permanent account bans. Always runs in a visible headed browser (`headless: false`) with zero stealth plugins or CAPTCHA/anti-bot bypass.
 
 ```sh
-bunx playwright install chromium
+bun run setup:browser
 BOARD_ADAPTER=chesscom CHESSCOM_ACK_TOS_RISK=true bun start
 ```
+
+Or use a system browser channel (`CHESSCOM_BROWSER_CHANNEL=chrome` or `msedge`), a custom binary (`CHESSCOM_BROWSER_EXECUTABLE`), or opt-in automatic Chromium download (`CHESSCOM_AUTO_INSTALL_BROWSER=true`).
 
 Log in manually inside the opened Chromium window (stored locally in `CHESSCOM_USER_DATA_DIR`, gitignored as `.chesscom-profile/`). If a login, verification, or CAPTCHA gate appears, the plugin aborts cleanly and asks you to complete it manually.
 
@@ -59,6 +61,9 @@ See [`.env.example`](.env.example). Never commit secrets (`LICHESS_TOKEN`) or br
 | `CHESSCOM_ACK_TOS_RISK` | `false` | Must be `true` to enable Chess.com Playwright adapter |
 | `CHESSCOM_USER_DATA_DIR` | `.chesscom-profile` | Persistent Chromium profile directory (gitignored) |
 | `CHESSCOM_BASE_URL` | `https://www.chess.com` | Chess.com base URL |
+| `CHESSCOM_BROWSER_EXECUTABLE` | _(empty)_ | Custom browser executable path (mutually exclusive with `CHESSCOM_BROWSER_CHANNEL`) |
+| `CHESSCOM_BROWSER_CHANNEL` | _(empty)_ | System browser channel, e.g. `chrome` or `msedge` (mutually exclusive with `CHESSCOM_BROWSER_EXECUTABLE`) |
+| `CHESSCOM_AUTO_INSTALL_BROWSER` | `false` | Opt-in: run `bun x playwright install chromium` once on missing Playwright Chromium |
 | `PLUGIN_CONTROL_HOST` | `127.0.0.1` | Loopback bind host (`127.0.0.1`, `localhost`, or `::1` only) |
 | `PLUGIN_CONTROL_PORT` | _(disabled)_ | Opt-in HTTP control port (`CONTROL_PORT` fallback) |
 | `PLUGIN_CONTROL_TOKEN` | _(empty)_ | Optional Bearer token for `/config` endpoints |

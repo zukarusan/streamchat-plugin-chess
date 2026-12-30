@@ -12,6 +12,9 @@ function createAdapter(config: Config): BoardAdapter {
       ackTosRisk: config.chesscomAckTosRisk,
       userDataDir: config.chesscomUserDataDir,
       baseUrl: config.chesscomBaseUrl,
+      browserExecutable: config.chesscomBrowserExecutable,
+      browserChannel: config.chesscomBrowserChannel,
+      autoInstallBrowser: config.chesscomAutoInstallBrowser,
     });
   }
   return new LichessBotAdapter({

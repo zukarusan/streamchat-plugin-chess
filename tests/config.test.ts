@@ -14,6 +14,36 @@ describe('loadConfig', () => {
     expect(cfg.chesscomAckTosRisk).toBe(false);
     expect(cfg.chesscomUserDataDir).toBe('.chesscom-profile');
     expect(cfg.chesscomBaseUrl).toBe('https://www.chess.com');
+    expect(cfg.chesscomBrowserExecutable).toBe('');
+    expect(cfg.chesscomBrowserChannel).toBe('');
+    expect(cfg.chesscomAutoInstallBrowser).toBe(false);
+  });
+
+  test('parses chesscom browser configuration and rejects mutually exclusive options', () => {
+    const withExec = loadConfig({
+      CHESSCOM_BROWSER_EXECUTABLE: '  C:\\Program Files\\Google\\Chrome\\chrome.exe  ',
+      CHESSCOM_AUTO_INSTALL_BROWSER: 'TRUE',
+    });
+    expect(withExec.chesscomBrowserExecutable).toBe(
+      'C:\\Program Files\\Google\\Chrome\\chrome.exe',
+    );
+    expect(withExec.chesscomBrowserChannel).toBe('');
+    expect(withExec.chesscomAutoInstallBrowser).toBe(true);
+
+    const withChannel = loadConfig({
+      CHESSCOM_BROWSER_CHANNEL: ' msedge ',
+      CHESSCOM_AUTO_INSTALL_BROWSER: '1',
+    });
+    expect(withChannel.chesscomBrowserExecutable).toBe('');
+    expect(withChannel.chesscomBrowserChannel).toBe('msedge');
+    expect(withChannel.chesscomAutoInstallBrowser).toBe(true);
+
+    expect(() =>
+      loadConfig({
+        CHESSCOM_BROWSER_EXECUTABLE: '/usr/bin/chromium',
+        CHESSCOM_BROWSER_CHANNEL: 'chrome',
+      }),
+    ).toThrow('Cannot set both CHESSCOM_BROWSER_EXECUTABLE and CHESSCOM_BROWSER_CHANNEL');
   });
 
   test('fails fast on invalid bounds, urls, or enums', () => {
