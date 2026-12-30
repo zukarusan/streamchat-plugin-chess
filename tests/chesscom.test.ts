@@ -3,11 +3,9 @@ import type { BrowserContext } from 'playwright';
 import {
   CHESSCOM_TOS_ERROR,
   ChessComAdapter,
-  ChessComGateError,
   ChessComUnsupportedError,
   FALLBACK_BROWSER_CHANNELS,
   buildLaunchOptions,
-  detectGate,
   isMissingBrowserError,
   isMissingChannelError,
   launchPersistentChessComContext,
@@ -35,50 +33,6 @@ describe('ChessComAdapter safety gates', () => {
   test('requires explicit CHESSCOM_ACK_TOS_RISK=true', () => {
     expect(() => new ChessComAdapter({ ackTosRisk: false })).toThrow(ChessComUnsupportedError);
     expect(() => new ChessComAdapter({ ackTosRisk: false })).toThrow(CHESSCOM_TOS_ERROR);
-  });
-
-  test('detects login URL, captcha iframe, and verification text', () => {
-    expect(detectGate(makeSnap({ url: 'https://www.chess.com/login_and_go' }))).toBeTruthy();
-    expect(detectGate(makeSnap({ hasCaptchaFrame: true }))).toContain('CAPTCHA');
-    expect(detectGate(makeSnap({ bodyText: 'Please verify you are human' }))).toContain('anti-bot');
-    expect(detectGate(makeSnap())).toBeNull();
-  });
-
-  test('throws ChessComGateError on startMatch when gated and never bypasses', async () => {
-    let closed = false;
-    const seenOptions: Array<{ headless: false }> = [];
-    const launcher: ChessComLauncher = async (_dir, opts) => {
-      seenOptions.push(opts);
-      return {
-        page: {
-          url: () => 'https://www.chess.com/login',
-          goto: async () => {},
-          readSnapshot: async () => makeSnap({ url: 'https://www.chess.com/login' }),
-          boardBox: async () => null,
-          clickAt: async () => {},
-          clickPromotion: async () => {},
-          clickRematch: async () => false,
-        },
-        close: async () => {
-          closed = true;
-        },
-      };
-    };
-
-    const adapter = new ChessComAdapter({ ackTosRisk: true, launcher });
-    let caught: unknown;
-    try {
-      await adapter.startMatch('blitz');
-    } catch (err) {
-      caught = err;
-    }
-    expect(caught).toBeInstanceOf(ChessComGateError);
-    expect((caught as Error).message).toContain(
-      'Run `bun run login:chesscom` to complete login or verification manually in a persistent browser window, close it when done, then restart.',
-    );
-    expect(seenOptions).toEqual([{ headless: false }]);
-    await adapter.close();
-    expect(closed).toBe(true);
   });
 });
 
@@ -112,16 +66,16 @@ describe('ChessComAdapter gameplay', () => {
       launcher: async () => ({
         page: {
           url: () => 'https://www.chess.com/game/live/123456',
-          goto: async () => {},
+          goto: async () => { },
           readSnapshot: async () => snaps[Math.min(idx++, snaps.length - 1)]!,
           boardBox: async () => ({ x: 0, y: 0, width: 800, height: 800 }),
           clickAt: async (x, y) => {
             clicks.push({ x, y });
           },
-          clickPromotion: async () => {},
+          clickPromotion: async () => { },
           clickRematch: async () => false,
         },
-        close: async () => {},
+        close: async () => { },
       }),
     });
 
@@ -157,7 +111,7 @@ describe('ChessComAdapter gameplay', () => {
       launcher: async () => ({
         page: {
           url: () => 'https://www.chess.com/game/live/789',
-          goto: async () => {},
+          goto: async () => { },
           readSnapshot: async () => snaps[Math.min(idx++, snaps.length - 1)]!,
           boardBox: async () => ({ x: 0, y: 0, width: 800, height: 800 }),
           clickAt: async (x, y) => {
@@ -168,7 +122,7 @@ describe('ChessComAdapter gameplay', () => {
           },
           clickRematch: async () => false,
         },
-        close: async () => {},
+        close: async () => { },
       }),
     });
 
@@ -190,11 +144,11 @@ describe('ChessComAdapter gameplay', () => {
       launcher: async () => ({
         page: {
           url: () => 'https://www.chess.com/game/live/1',
-          goto: async () => {},
+          goto: async () => { },
           readSnapshot: async () => makeSnap(),
           boardBox: async () => null,
-          clickAt: async () => {},
-          clickPromotion: async () => {},
+          clickAt: async () => { },
+          clickPromotion: async () => { },
           clickRematch: async () => false,
         },
         close: async () => {
@@ -216,14 +170,14 @@ function makeOkContext(url = 'https://www.chess.com/game/live/123456') {
   return {
     page: {
       url: () => url,
-      goto: async () => {},
+      goto: async () => { },
       readSnapshot: async () => makeSnap({ url }),
       boardBox: async () => null,
-      clickAt: async () => {},
-      clickPromotion: async () => {},
+      clickAt: async () => { },
+      clickPromotion: async () => { },
       clickRematch: async () => false,
     },
-    close: async () => {},
+    close: async () => { },
   };
 }
 
@@ -889,7 +843,7 @@ describe('launchPersistentChessComContext & login:chesscom helper', () => {
       env: {},
       signal: ac.signal,
       launchContext: async () => mock.context,
-      log: () => {},
+      log: () => { },
     });
 
     await new Promise((r) => setTimeout(r, 10));

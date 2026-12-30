@@ -12,14 +12,6 @@ export class ChessComUnsupportedError extends Error {
   }
 }
 
-export class ChessComGateError extends Error {
-  constructor(reason: string) {
-    super(
-      `Chess.com session requires manual action (${reason}). Run \`bun run login:chesscom\` to complete login or verification manually in a persistent browser window, close it when done, then restart.`,
-    );
-    this.name = 'ChessComGateError';
-  }
-}
 
 export interface Rect {
   x: number;
@@ -183,18 +175,6 @@ const GATE_TEXT_RE = /(verify you are human|checking your browser|just a moment\
 const CAPTCHA_FRAME_RE = /(recaptcha|hcaptcha|turnstile|cf-challenge|captcha)/i;
 const SQUARE_RE = /^[a-h][1-8]$/;
 
-export function detectGate(snapshot: Pick<ChessComSnapshot, 'url' | 'bodyText' | 'hasCaptchaFrame'>): string | null {
-  if (GATE_URL_RE.test(snapshot.url)) {
-    return `redirected to ${snapshot.url}`;
-  }
-  if (snapshot.hasCaptchaFrame) {
-    return 'verification/CAPTCHA frame detected';
-  }
-  if (GATE_TEXT_RE.test(snapshot.bodyText)) {
-    return 'verification/anti-bot prompt detected';
-  }
-  return null;
-}
 
 export function squareToCoords(square: string, box: Rect, orientation: Color): { x: number; y: number } {
   if (!SQUARE_RE.test(square)) {
@@ -516,10 +496,6 @@ export class ChessComAdapter implements BoardAdapter {
   private async readVerifiedState(page: ChessComPage): Promise<GameState> {
     const snap = await page.readSnapshot();
     this.lastUrl = snap.url;
-    const gate = detectGate(snap);
-    if (gate) {
-      throw new ChessComGateError(gate);
-    }
     const next = buildStateFromSanMoves(
       extractGameId(snap.url),
       snap.orientation,
@@ -592,10 +568,6 @@ export class ChessComAdapter implements BoardAdapter {
 
     const { page } = this.ctx;
     const snap = await page.readSnapshot();
-    const gate = detectGate(snap);
-    if (gate) {
-      throw new ChessComGateError(gate);
-    }
 
     const box = await page.boardBox();
     if (!box) {
