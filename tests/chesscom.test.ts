@@ -9,6 +9,7 @@ import {
   FALLBACK_BROWSER_CHANNELS,
   LIVE_GAME_URL_RE,
   buildLaunchOptions,
+  buildStateFromSanMoves,
   detectGate,
   isMissingBrowserError,
   isMissingChannelError,
@@ -131,6 +132,23 @@ describe('squareToCoords', () => {
     expect(squareToCoords('e7', box, 'black')).toEqual({ x: 450, y: 850 });
     expect(squareToCoords('e5', box, 'black')).toEqual({ x: 450, y: 650 });
     expect(squareToCoords('h8', box, 'black')).toEqual({ x: 150, y: 950 });
+  });
+});
+
+describe('buildStateFromSanMoves', () => {
+  test('includes failing index, move, and sanMoves list on invalid move', () => {
+    const sanMoves = ['Nf3', 'd4', 'd6'];
+    let caught: unknown;
+    try {
+      buildStateFromSanMoves('123', 'white', sanMoves, 'ongoing');
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    const msg = (caught as Error).message;
+    expect(msg).toContain('"d4"');
+    expect(msg).toContain('index 1');
+    expect(msg).toContain(JSON.stringify(sanMoves));
   });
 });
 
