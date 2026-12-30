@@ -10,6 +10,8 @@ import {
   detectGate,
   isMissingBrowserError,
   isMissingChannelError,
+  mapGameOver,
+  resetProfileLocks,
   launchPersistentChessComContext,
   squareToCoords,
   type ChessComLaunchOptions,
@@ -30,6 +32,8 @@ function makeSnap(overrides: Partial<ChessComSnapshot> = {}): ChessComSnapshot {
     ...overrides,
   };
 }
+
+afterEach(resetProfileLocks);
 
 describe('ChessComAdapter safety gates', () => {
   test('requires explicit CHESSCOM_ACK_TOS_RISK=true', () => {
@@ -899,7 +903,6 @@ describe('launchPersistentChessComContext & login:chesscom helper', () => {
   });
 });
 
-import { mapGameOver, resetProfileLocks } from '../src/adapters/chesscom.ts';
 
 describe('mapGameOver', () => {
   test('maps result text', () => {
@@ -917,7 +920,6 @@ test('no Math.random in adapter click path', async () => {
   expect(src.includes('Math.' + 'random')).toBe(false);
 });
 
-afterEach(resetProfileLocks);
 
 describe('ChessComAdapter lifecycle guards', () => {
   const mk = (snaps: ChessComSnapshot[], extra: Record<string, unknown> = {}, clicks: number[] = []) => {
