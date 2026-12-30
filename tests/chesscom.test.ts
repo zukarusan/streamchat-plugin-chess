@@ -976,3 +976,23 @@ describe('ChessComAdapter lifecycle guards', () => {
     await a.close();
   });
 });
+
+test('submitMove waits boundedly for board then throws ChessComBoardError', async () => {
+  let calls = 0;
+  const a = new ChessComAdapter({
+    ackTosRisk: true, pollIntervalMs: 1, confirmAttempts: 3,
+    launcher: async () => ({
+      page: {
+        url: () => 'https://www.chess.com/game/live/1', goto: async () => {},
+        readSnapshot: async () => makeSnap(),
+        boardBox: async () => { calls++; return null; },
+        clickAt: async () => {}, clickPromotion: async () => {}, clickRematch: async () => false,
+      } as never,
+      close: async () => {},
+    }),
+  });
+  await a.startMatch('blitz');
+  await expect(a.submitMove('e2e4')).rejects.toThrow('board not found');
+  expect(calls).toBe(3);
+  await a.close();
+});
