@@ -187,4 +187,49 @@ describe('GatewayClient', () => {
     expect(await client.recordWindow(3, { events: ['chat'] })).toEqual(msgs);
     expect(getCalls).toBe(1);
   });
+
+  test('waits window duration before polling GET when initial SSE connect returns 500', async () => {
+    const msgs: ChatMessage[] = [
+      { id: '5', platform: 'twitch', channel: 'demo', username: 'pat', text: '!move e4', event: 'chat', timestamp: '2026-12-30T00:00:01Z' },
+    ];
+    const events: string[] = [];
+    let bodyCancelled = false;
+
+    const mockFetch: FetchFn = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/v1/chats/stream')) {
+        events.push('sse:500');
+        const body = new ReadableStream<Uint8Array>({
+          cancel() {
+            bodyCancelled = true;
+          },
+        });
+        return new Response(body, { status: 500 });
+      }
+      if (url.endsWith('/v1/recordings') && init?.method === 'POST') {
+        events.push('post');
+        return Response.json({ id: 'rec-5', start_at: '', end_at: '', filter: {}, done: false, messages: [] }, { status: 202 });
+      }
+      if (url.endsWith('/v1/recordings/rec-5')) {
+        events.push('get');
+        return Response.json({ id: 'rec-5', start_at: '', end_at: '', filter: {}, done: true, messages: msgs }, { status: 200 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    const sleepDurations: number[] = [];
+    const client = new GatewayClient({
+      baseUrl: 'http://gw.local:8080',
+      fetchFn: mockFetch,
+      sleepFn: async (ms) => {
+        events.push(`sleep:${ms}`);
+        sleepDurations.push(ms);
+      },
+    });
+
+    expect(await client.recordWindow(4, { events: ['chat'] })).toEqual(msgs);
+    expect(bodyCancelled).toBe(true);
+    expect(sleepDurations).toEqual([4000]);
+    expect(events).toEqual(['sse:500', 'post', 'sleep:4000', 'get']);
+  });
 });

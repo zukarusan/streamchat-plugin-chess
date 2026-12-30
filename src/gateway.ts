@@ -38,6 +38,7 @@ export type FetchFn = (input: string | URL | Request, init?: RequestInit) => Pro
 export interface GatewayClientOptions {
   baseUrl: string;
   fetchFn?: FetchFn;
+  sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
   fallbackGraceMs?: number;
   pollIntervalMs?: number;
   pollMaxAttempts?: number;
@@ -138,6 +139,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 export class GatewayClient {
   private readonly baseUrl: string;
   private readonly fetchFn: FetchFn;
+  private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly fallbackGraceMs: number;
   private readonly pollIntervalMs: number;
   private readonly pollMaxAttempts: number;
@@ -145,6 +147,7 @@ export class GatewayClient {
   constructor(opts: GatewayClientOptions) {
     this.baseUrl = opts.baseUrl.replace(/\/+$/, '');
     this.fetchFn = opts.fetchFn ?? fetch;
+    this.sleepFn = opts.sleepFn ?? sleep;
     this.fallbackGraceMs = opts.fallbackGraceMs ?? 1500;
     this.pollIntervalMs = opts.pollIntervalMs ?? 250;
     this.pollMaxAttempts = opts.pollMaxAttempts ?? 12;
@@ -220,9 +223,15 @@ export class GatewayClient {
         });
         if (res.ok && res.body) {
           sseRes = res;
+        } else {
+          await res.body?.cancel().catch(() => {});
         }
       } catch {
         sseRes = null;
+      }
+
+      if (signal?.aborted) {
+        throw signal.reason ?? new DOMException('Aborted', 'AbortError');
       }
 
       if (sseRes?.body) {
@@ -277,7 +286,9 @@ export class GatewayClient {
       }
       targetId = rec.id;
 
-      if (buffered.has(rec.id)) {
+      if (!sseRes?.body) {
+        await this.sleepFn(durationSeconds * 1000, signal);
+      } else if (buffered.has(rec.id)) {
         const hit = buffered.get(rec.id);
         if (hit !== null && hit !== undefined) {
           return hit;
@@ -312,7 +323,7 @@ export class GatewayClient {
           return snap.messages ?? [];
         }
         if (attempt + 1 < this.pollMaxAttempts) {
-          await sleep(this.pollIntervalMs, signal);
+          await this.sleepFn(this.pollIntervalMs, signal);
         }
       }
       throw new Error(`Recording ${rec.id} did not complete in time`);

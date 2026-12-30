@@ -182,7 +182,11 @@ async function defaultPlaywrightLauncher(
         const bodyText = document.body?.innerText ?? '';
         const board = document.querySelector('wc-chess-board, chess-board, .board');
         const orientation = board?.classList.contains('flipped') ? 'black' : 'white';
-        const nodes = Array.from(document.querySelectorAll('.main-line-row .node, [data-ply] .node-highlight-content'));
+        const primaryNodes = Array.from(document.querySelectorAll('.main-line-row .node'));
+        const nodes =
+          primaryNodes.length > 0
+            ? primaryNodes
+            : Array.from(document.querySelectorAll('[data-ply] .node-highlight-content'));
         const sanMoves = nodes
           .map((el) => (el.textContent ?? '').trim())
           .filter((t) => t.length > 0 && !/^\d+\.+$/.test(t));
@@ -291,6 +295,10 @@ export class ChessComAdapter implements BoardAdapter {
     }
     // Always headed (headless: false); never stealth or bypass anti-bot controls.
     this.ctx = await this.launcher(this.userDataDir, { headless: false });
+    if (signal?.aborted) {
+      await this.close();
+      throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+    }
     const { page } = this.ctx;
     await page.goto(`${this.baseUrl}/play/online`);
     return this.readVerifiedState(page);
