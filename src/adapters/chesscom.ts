@@ -747,10 +747,6 @@ export class ChessComAdapter implements BoardAdapter {
   private async readVerifiedState(page: ChessComPage, checkLive = true): Promise<GameState> {
     const snap = await page.readSnapshot();
     this.lastUrl = snap.url;
-    // const gate = detectGate(snap);
-    // if (gate) {
-    //   throw new ChessComGateError(gate);
-    // }
     const over = snap.status === 'ongoing' && snap.gameOverText ? mapGameOver(snap.gameOverText) : snap;
     const sanKey = snap.sanMoves.join(' ');
     if (snap.sanMoves.length > 0 && sanKey !== this.lastSanKey) {
@@ -844,10 +840,6 @@ export class ChessComAdapter implements BoardAdapter {
       }
       const first = await this.readVerifiedState(page, false);
       if (page.selectTimeControl && !(await page.selectTimeControl(_timeControl))) {
-        // const gate = detectGate(await page.readSnapshot());
-        // if (gate) {
-        //   throw new ChessComGateError(gate);
-        // }
         const diag = await this.tryDumpDiagnostics(page);
         throw new ChessComUnsupportedError(
           `Chess.com time control "${_timeControl}" selector not found (SELECTORS.timeControl) at ${page.url()}${diag}`,
@@ -913,10 +905,6 @@ export class ChessComAdapter implements BoardAdapter {
 
     const { page } = this.ctx;
     const snap = await page.readSnapshot();
-      // const gate = detectGate(snap);
-      // if (gate) {
-      //   throw new ChessComGateError(gate);
-      // }
 
     let box = await page.boardBox();
     for (let i = 1; !box && i < this.confirmAttempts; i++) {
