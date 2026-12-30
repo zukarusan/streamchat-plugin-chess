@@ -619,14 +619,19 @@ export class ChessComAdapter implements BoardAdapter {
       throw signal.reason ?? new DOMException('Aborted', 'AbortError');
     }
     const { page } = this.ctx;
-    await page.goto(`${this.baseUrl}/play/online`);
-    const first = await this.readVerifiedState(page);
-    if (page.selectTimeControl && !(await page.selectTimeControl(_timeControl))) {
-      throw new ChessComUnsupportedError(
-        `Chess.com time control "${_timeControl}" selector not found (SELECTORS.timeControl) at ${page.url()}`,
-      );
+    try {
+      await page.goto(`${this.baseUrl}/play/online`);
+      const first = await this.readVerifiedState(page);
+      if (page.selectTimeControl && !(await page.selectTimeControl(_timeControl))) {
+        throw new ChessComUnsupportedError(
+          `Chess.com time control "${_timeControl}" selector not found (SELECTORS.timeControl) at ${page.url()}`,
+        );
+      }
+      return first;
+    } catch (err) {
+      await this.close();
+      throw err;
     }
-    return first;
   }
 
   async getState(): Promise<GameState> {
@@ -753,9 +758,12 @@ export class ChessComAdapter implements BoardAdapter {
     const ctx = this.ctx;
     this.ctx = null;
     this.state = null;
-    this.unlock();
-    if (ctx) {
-      await ctx.close();
+    try {
+      if (ctx) {
+        await ctx.close();
+      }
+    } finally {
+      this.unlock();
     }
   }
 }
