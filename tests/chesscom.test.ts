@@ -998,6 +998,17 @@ describe('ChessComAdapter lifecycle guards', () => {
     await expect(a.startMatch('rapid')).rejects.toThrow(ChessComUnsupportedError);
     await a.close();
   });
+
+  test('selector failure dumps diagnostics and names dir in error', async () => {
+    let dumped = '';
+    const a = mk([makeSnap()], {
+      selectTimeControl: async () => false,
+      dumpDiagnostics: async (d: string) => { dumped = d; },
+    });
+    await expect(a.startMatch('blitz')).rejects.toThrow('.chesscom-debug');
+    expect(dumped).toContain('.chesscom-debug');
+    await a.close();
+  });
 });
 
 test('submitMove waits boundedly for board then throws ChessComBoardError', async () => {

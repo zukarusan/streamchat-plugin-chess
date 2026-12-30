@@ -1,3 +1,5 @@
+import { mkdir, writeFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { Chess } from 'chess.js';
 import type { BrowserContext } from 'playwright';
 import type { BoardAdapter, Color, GameState, GameStatus, TimeControl } from './types.ts';
@@ -103,7 +105,17 @@ export interface ChessComPage {
   clickNewGame?(): Promise<boolean>;
   selectTimeControl?(tc: TimeControl): Promise<boolean>;
   pressEscape?(): Promise<void>;
+  /** Writes screenshot + visible-control JSON into dir (no cookies/storage/body HTML). */
+  dumpDiagnostics?(dir: string): Promise<void>;
 }
+
+export const CHESSCOM_DEBUG_DIR = '.chesscom-debug';
+
+const TIME_CONTROL_UI: Record<TimeControl, { label: string; options: string[] }> = {
+  bullet: { label: 'Bullet', options: ['1'] },
+  blitz: { label: 'Blitz', options: ['5', '3'] },
+  rapid: { label: 'Rapid', options: ['10'] },
+};
 
 export interface ChessComContext {
   page: ChessComPage;
@@ -505,11 +517,53 @@ async function defaultPlaywrightLauncher(
       await btn.click();
       return true;
     },
+    // LIVE-CHECK: text/role locators for chess.com /play/online; unverified against the live DOM.
     selectTimeControl: async (tc: TimeControl) => {
-      const btn = pwPage.getByRole('button', { name: SELECTORS.timeControl(tc) }).first();
-      if ((await btn.count()) === 0) return false;
-      await btn.click();
+      const click = async (loc: ReturnType<typeof pwPage.getByRole>): Promise<boolean> => {
+        if ((await loc.count()) === 0) return false;
+        await loc.click({ timeout: 3000 });
+        return true;
+      };
+      const guest = /^(play|continue) as guest$/i;
+      // Plain guest-continue only; CAPTCHA/Cloudflare gates are detected elsewhere and never bypassed.
+      await click(pwPage.getByRole('button', { name: guest }).first()).catch(() => false);
+      await click(pwPage.getByRole('link', { name: guest }).first()).catch(() => false);
+      const picker = pwPage.getByRole('button', { name: /^\s*\d+(\s*\|\s*\d+)?\s*min\b/i }).first();
+      if ((await picker.count()) === 0) return false;
+      await picker.click({ timeout: 3000 });
+      const ui = TIME_CONTROL_UI[tc];
+      await click(pwPage.getByRole('button', { name: new RegExp(`^${ui.label}$`, 'i') }).first()).catch(() => false);
+      let chosen = false;
+      for (const opt of ui.options) {
+        const loc = pwPage.getByRole('button', { name: new RegExp(`^\\s*${opt}\\s*min\\s*$`, 'i') }).first();
+        if (await click(loc).catch(() => false)) {
+          chosen = true;
+          break;
+        }
+      }
+      if (!chosen) return false;
+      await click(pwPage.getByRole('button', { name: /^play$/i }).first()).catch(() => false);
       return true;
+    },
+    dumpDiagnostics: async (dir: string) => {
+      await pwPage.screenshot({ path: resolve(dir, 'screenshot.png') });
+      const items = await pwPage.evaluate(() =>
+        Array.from(document.querySelectorAll('button,[role=button],a,[data-cy]'))
+          .filter((el) => (el as HTMLElement).offsetParent !== null)
+          .slice(0, 200)
+          .map((el) => ({
+            tag: el.tagName.toLowerCase(),
+            text: (el.textContent ?? '').trim().slice(0, 120),
+            classes: el.getAttribute('class') ?? '',
+            ariaLabel: el.getAttribute('aria-label') ?? '',
+            data: Object.fromEntries(
+              Array.from(el.attributes)
+                .filter((a) => a.name.startsWith('data-'))
+                .map((a) => [a.name, a.value]),
+            ),
+          })),
+      );
+      await writeFile(resolve(dir, 'elements.json'), JSON.stringify({ url: pwPage.url(), items }, null, 2));
     },
     pressEscape: async () => {
       await pwPage.keyboard.press('Escape');
@@ -631,8 +685,19 @@ export class ChessComAdapter implements BoardAdapter {
         if (gate) {
           throw new ChessComGateError(gate);
         }
+        let diag = '';
+        if (page.dumpDiagnostics) {
+          const dir = resolve(CHESSCOM_DEBUG_DIR);
+          try {
+            await mkdir(dir, { recursive: true });
+            await page.dumpDiagnostics(dir);
+            diag = `; diagnostics in ${dir}`;
+          } catch {
+            diag = '; diagnostics dump failed';
+          }
+        }
         throw new ChessComUnsupportedError(
-          `Chess.com time control "${_timeControl}" selector not found (SELECTORS.timeControl) at ${page.url()}`,
+          `Chess.com time control "${_timeControl}" selector not found (SELECTORS.timeControl) at ${page.url()}${diag}`,
         );
       }
       return first;
