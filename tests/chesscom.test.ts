@@ -12,6 +12,7 @@ import {
   buildStateFromSanMoves,
   isMissingBrowserError,
   isMissingChannelError,
+  isTransientNavigationError,
   mapGameOver,
   resetProfileLocks,
   launchPersistentChessComContext,
@@ -1273,5 +1274,129 @@ describe('Chess.com locale-agnostic selectors', () => {
     );
     expect(SELECTORS.timeControlDropdown).not.toMatch(/_[0-9a-f]{6,}/i);
     expect(SELECTORS.startGameButton).not.toMatch(/_[0-9a-f]{6,}/i);
+  });
+});
+
+describe('ChessComAdapter transient navigation retry & guest modal', () => {
+  test('isTransientNavigationError matches navigation context errors and ignores unrelated errors', () => {
+    expect(
+      isTransientNavigationError(
+        new Error('page.evaluate: Execution context was destroyed, most likely because of a navigation.'),
+      ),
+    ).toBe(true);
+    expect(
+      isTransientNavigationError('Protocol error: Cannot find context with specified id'),
+    ).toBe(true);
+    expect(isTransientNavigationError(new Error('Target page, context or browser has been closed'))).toBe(false);
+    expect(isTransientNavigationError(new Error('ECONNREFUSED'))).toBe(false);
+  });
+
+  test('matchmaking retries transient navigation errors and succeeds on next poll tick', async () => {
+    let snapCalls = 0;
+    let liveCalls = 0;
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      pollIntervalMs: 1,
+      startTimeoutMs: 200,
+      launcher: async () => ({
+        page: {
+          url: () => 'https://www.chess.com/game/live/9001',
+          goto: async () => {},
+          readSnapshot: async () => {
+            snapCalls += 1;
+            if (snapCalls === 2) {
+              throw new Error('Execution context was destroyed, most likely because of a navigation');
+            }
+            return makeSnap({ url: 'https://www.chess.com/game/live/9001' });
+          },
+          boardBox: async () => null,
+          clickAt: async () => {},
+          clickPromotion: async () => {},
+          clickRematch: async () => false,
+          isGameLive: async () => {
+            liveCalls += 1;
+            if (liveCalls === 1) {
+              throw new Error('Cannot find context with specified id');
+            }
+            return true;
+          },
+        },
+        close: async () => {},
+      }),
+    });
+
+    const state = await adapter.startMatch('blitz');
+    expect(state.gameId).toBe('9001');
+    expect(snapCalls).toBe(4);
+    expect(liveCalls).toBe(2);
+    await adapter.close();
+  });
+
+  test('matchmaking rethrows non-navigation errors immediately without retrying', async () => {
+    let snapCalls = 0;
+    const fatalErr = new Error('Target page, context or browser has been closed');
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      pollIntervalMs: 1,
+      startTimeoutMs: 200,
+      launcher: async () => ({
+        page: {
+          url: () => 'https://www.chess.com/play/online',
+          goto: async () => {},
+          readSnapshot: async () => {
+            snapCalls += 1;
+            if (snapCalls === 2) {
+              throw fatalErr;
+            }
+            return makeSnap({ url: 'https://www.chess.com/play/online' });
+          },
+          boardBox: async () => null,
+          clickAt: async () => {},
+          clickPromotion: async () => {},
+          clickRematch: async () => false,
+          isGameLive: async () => false,
+        },
+        close: async () => {},
+      }),
+    });
+
+    await expect(adapter.startMatch('blitz')).rejects.toBe(fatalErr);
+    expect(snapCalls).toBe(2);
+  });
+
+  test('clickPlayAsGuest is called once before/during matchmaking and stops after returning true', async () => {
+    let guestCalls = 0;
+    let liveCalls = 0;
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      pollIntervalMs: 1,
+      startTimeoutMs: 200,
+      launcher: async () => ({
+        page: {
+          url: () => 'https://www.chess.com/game/live/555',
+          goto: async () => {},
+          readSnapshot: async () => makeSnap({ url: 'https://www.chess.com/game/live/555' }),
+          boardBox: async () => null,
+          clickAt: async () => {},
+          clickPromotion: async () => {},
+          clickRematch: async () => false,
+          clickPlayAsGuest: async () => {
+            guestCalls += 1;
+            return guestCalls >= 2;
+          },
+          isGameLive: async () => {
+            liveCalls += 1;
+            return liveCalls >= 3;
+          },
+        },
+        close: async () => {},
+      }),
+    });
+
+    const state = await adapter.startMatch('blitz');
+    expect(state.gameId).toBe('555');
+    expect(guestCalls).toBe(2);
+    expect(liveCalls).toBe(3);
+    await adapter.close();
   });
 });

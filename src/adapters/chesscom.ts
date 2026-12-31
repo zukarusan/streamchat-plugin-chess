@@ -109,6 +109,7 @@ export interface ChessComPage {
   clickPromotion(piece: 'q' | 'r' | 'b' | 'n'): Promise<void>;
   clickRematch(): Promise<boolean>;
   clickNewGame?(): Promise<boolean>;
+  clickPlayAsGuest?(): Promise<boolean>;
   selectTimeControl?(tc: TimeControl): Promise<boolean>;
   /** Returns true when a real game has started (not still matchmaking / pre-game). */
   isGameLive?(): Promise<boolean>;
@@ -177,6 +178,16 @@ const MISSING_CHANNEL_PATTERNS = [
 ] as const;
 
 export const FALLBACK_BROWSER_CHANNELS = ['chrome', 'msedge'] as const;
+
+const TRANSIENT_NAVIGATION_PATTERNS = [
+  'execution context was destroyed',
+  'cannot find context with specified id',
+] as const;
+
+export function isTransientNavigationError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return TRANSIENT_NAVIGATION_PATTERNS.some((pattern) => msg.includes(pattern));
+}
 
 export function isMissingBrowserError(err: unknown): boolean {
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
@@ -583,6 +594,15 @@ async function defaultPlaywrightLauncher(
       await btn.click();
       return true;
     },
+    clickPlayAsGuest: async () => {
+      // Harmless initial guest choice button only; never touches CAPTCHA or anti-bot frames.
+      const btn = pwPage
+        .getByRole('button', { name: /play as guest|main sebagai tamu|tamu/i })
+        .first();
+      if ((await btn.count()) === 0 || !(await btn.isVisible())) return false;
+      await btn.click({ timeout: 3000 });
+      return true;
+    },
     // LIVE-CHECK: text/role locators for chess.com /play/online, with locale-agnostic DOM fallbacks from .chesscom-debug/elements.json.
     selectTimeControl: async (tc: TimeControl) => {
       const click = async (loc: ReturnType<typeof pwPage.locator>): Promise<boolean> => {
@@ -799,17 +819,31 @@ export class ChessComAdapter implements BoardAdapter {
     page: ChessComPage,
     signal?: AbortSignal,
     requireFreshOngoing = false,
+    initialGuestClicked = false,
   ): Promise<GameState> {
     const deadline = Date.now() + this.startTimeoutMs;
     console.log('[chess] matchmaking...');
+    let guestClicked = initialGuestClicked || requireFreshOngoing;
     while (true) {
       if (signal?.aborted) {
         throw abortError(signal);
       }
-      const next = await this.readVerifiedState(page, false);
-      const ready = !requireFreshOngoing || (next.status === 'ongoing' && next.moves.length === 0);
-      if (ready && (await page.isGameLive!())) {
-        return next;
+      try {
+        if (!guestClicked && page.clickPlayAsGuest) {
+          guestClicked = await page.clickPlayAsGuest();
+        }
+        const next = await this.readVerifiedState(page, false);
+        const ready = !requireFreshOngoing || (next.status === 'ongoing' && next.moves.length === 0);
+        if (ready && (await page.isGameLive!())) {
+          return next;
+        }
+      } catch (err) {
+        if (!isTransientNavigationError(err)) {
+          throw err;
+        }
+      }
+      if (signal?.aborted) {
+        throw abortError(signal);
       }
       if (Date.now() >= deadline) {
         const diag = await this.tryDumpDiagnostics(page);
@@ -854,6 +888,16 @@ export class ChessComAdapter implements BoardAdapter {
         }
         return state;
       }
+      let guestClicked = false;
+      if (page.clickPlayAsGuest) {
+        try {
+          guestClicked = await page.clickPlayAsGuest();
+        } catch (err) {
+          if (!isTransientNavigationError(err)) {
+            throw err;
+          }
+        }
+      }
       const first = await this.readVerifiedState(page, false);
       if (page.selectTimeControl && !(await page.selectTimeControl(_timeControl))) {
         const diag = await this.tryDumpDiagnostics(page);
@@ -862,7 +906,7 @@ export class ChessComAdapter implements BoardAdapter {
         );
       }
       if (page.isGameLive) {
-        return await this.waitForGameLive(page, signal);
+        return await this.waitForGameLive(page, signal, false, guestClicked);
       }
       return first;
     } catch (err) {
