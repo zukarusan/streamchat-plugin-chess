@@ -37,6 +37,7 @@ export type FetchFn = (input: string | URL | Request, init?: RequestInit) => Pro
 
 export interface GatewayClientOptions {
   baseUrl: string;
+  adminToken?: string;
   fetchFn?: FetchFn;
   sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
   fallbackGraceMs?: number;
@@ -138,6 +139,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 export class GatewayClient {
   private readonly baseUrl: string;
+  private readonly adminToken: string;
   private readonly fetchFn: FetchFn;
   private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly fallbackGraceMs: number;
@@ -146,11 +148,17 @@ export class GatewayClient {
 
   constructor(opts: GatewayClientOptions) {
     this.baseUrl = opts.baseUrl.replace(/\/+$/, '');
+    this.adminToken = (opts.adminToken ?? '').trim();
     this.fetchFn = opts.fetchFn ?? fetch;
     this.sleepFn = opts.sleepFn ?? sleep;
     this.fallbackGraceMs = opts.fallbackGraceMs ?? 1500;
     this.pollIntervalMs = opts.pollIntervalMs ?? 250;
     this.pollMaxAttempts = opts.pollMaxAttempts ?? 12;
+  }
+
+  private authHeaders(extra?: Record<string, string>): Record<string, string> | undefined {
+    if (!this.adminToken) return extra;
+    return { ...extra, Authorization: `Bearer ${this.adminToken}` };
   }
 
   async startRecording(
@@ -172,7 +180,7 @@ export class GatewayClient {
 
     const res = await this.fetchFn(`${this.baseUrl}/v1/recordings`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(body),
       signal,
     });
@@ -183,8 +191,10 @@ export class GatewayClient {
   }
 
   async getRecording(id: string, signal?: AbortSignal): Promise<Recording> {
+    const headers = this.authHeaders();
     const res = await this.fetchFn(`${this.baseUrl}/v1/recordings/${encodeURIComponent(id)}`, {
       method: 'GET',
+      ...(headers ? { headers } : {}),
       signal,
     });
     if (!res.ok) {

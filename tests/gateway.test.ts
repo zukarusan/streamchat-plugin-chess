@@ -232,4 +232,40 @@ describe('GatewayClient', () => {
     expect(sleepDurations).toEqual([4000]);
     expect(events).toEqual(['sse:500', 'post', 'sleep:4000', 'get']);
   });
+
+  test('sends Authorization: Bearer header on recording requests when adminToken is set and omits when empty', async () => {
+    const captured: Array<{ method: string; url: string; headers?: HeadersInit }> = [];
+    const mockFetch: FetchFn = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      captured.push({ method, url, headers: init?.headers });
+      return Response.json(
+        { id: 'rec-auth', start_at: '', end_at: '', filter: {}, done: true, messages: [] },
+        { status: method === 'POST' ? 202 : 200 },
+      );
+    };
+
+    const authed = new GatewayClient({
+      baseUrl: 'http://gw.local:8080',
+      adminToken: '  secret-token  ',
+      fetchFn: mockFetch,
+    });
+    await authed.startRecording(3, { events: ['chat'] });
+    await authed.getRecording('rec-auth');
+
+    expect(new Headers(captured[0]?.headers).get('Authorization')).toBe('Bearer secret-token');
+    expect(new Headers(captured[1]?.headers).get('Authorization')).toBe('Bearer secret-token');
+
+    captured.length = 0;
+    const unauthed = new GatewayClient({
+      baseUrl: 'http://gw.local:8080',
+      adminToken: '   ',
+      fetchFn: mockFetch,
+    });
+    await unauthed.startRecording(3, { events: ['chat'] });
+    await unauthed.getRecording('rec-auth');
+
+    expect(new Headers(captured[0]?.headers).has('Authorization')).toBe(false);
+    expect(new Headers(captured[1]?.headers).has('Authorization')).toBe(false);
+  });
 });
