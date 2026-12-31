@@ -597,7 +597,7 @@ async function defaultPlaywrightLauncher(
     clickPlayAsGuest: async () => {
       // Harmless initial guest choice button only; never touches CAPTCHA or anti-bot frames.
       const btn = pwPage
-        .getByRole('button', { name: /play as guest|main sebagai tamu|tamu/i })
+        .getByRole('button', { name: /play as (?:a )?guest|main sebagai tamu|tamu/i })
         .first();
       if ((await btn.count()) === 0 || !(await btn.isVisible())) return false;
       await btn.click({ timeout: 3000 });
