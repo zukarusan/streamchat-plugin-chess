@@ -1272,6 +1272,7 @@ describe('Chess.com locale-agnostic selectors', () => {
     expect(SELECTORS.startGameButton).toBe(
       'button[data-variant="primary"][data-full-width="true"]',
     );
+    expect(SELECTORS.guestButton).toBe('#guest-button, a.authentication-intro-guest');
     expect(SELECTORS.timeControlDropdown).not.toMatch(/_[0-9a-f]{6,}/i);
     expect(SELECTORS.startGameButton).not.toMatch(/_[0-9a-f]{6,}/i);
   });

@@ -60,6 +60,7 @@ export const SELECTORS = {
   timeControl: (tc: string) => new RegExp(`^\\s*\\d+\\s*\\+?\\s*\\d*\\s*(min)?\\s*${tc}|${tc}`, 'i'),
   timeControlDropdown: 'button.cc-dropdown-button-component.cc-dropdown-button-full',
   startGameButton: 'button[data-variant="primary"][data-full-width="true"]',
+  guestButton: '#guest-button, a.authentication-intro-guest',
 } as const;
 
 export function mapGameOver(text: string): { status: GameStatus; winner?: Color } {
@@ -595,13 +596,20 @@ async function defaultPlaywrightLauncher(
       return true;
     },
     clickPlayAsGuest: async () => {
-      // Harmless initial guest choice button only; never touches CAPTCHA or anti-bot frames.
-      const btn = pwPage
-        .getByRole('button', { name: /play as (?:a )?guest|main sebagai tamu|tamu/i })
-        .first();
-      if ((await btn.count()) === 0 || !(await btn.isVisible())) return false;
-      await btn.click({ timeout: 3000 });
-      return true;
+      // Harmless initial guest choice button/link only; never touches CAPTCHA or anti-bot frames.
+      const guestNameRe = /play as (?:a )?guest|main sebagai tamu|tamu/i;
+      const candidates = [
+        pwPage.locator(SELECTORS.guestButton).first(),
+        pwPage.getByRole('button', { name: guestNameRe }).first(),
+        pwPage.getByRole('link', { name: guestNameRe }).first(),
+      ];
+      for (const loc of candidates) {
+        if ((await loc.count()) > 0 && (await loc.isVisible())) {
+          await loc.click({ timeout: 3000 });
+          return true;
+        }
+      }
+      return false;
     },
     // LIVE-CHECK: text/role locators for chess.com /play/online, with locale-agnostic DOM fallbacks from .chesscom-debug/elements.json.
     selectTimeControl: async (tc: TimeControl) => {
