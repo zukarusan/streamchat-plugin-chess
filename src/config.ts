@@ -4,6 +4,7 @@ export type BoardAdapterKind = 'lichess' | 'chesscom';
 
 export interface Config {
   gatewayHttpUrl: string;
+  gatewayAdminToken: string;
   chatPlatforms: string[];
   chatChannels: string[];
   voteMinSeconds: number;
@@ -152,6 +153,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 
   return {
     gatewayHttpUrl,
+    gatewayAdminToken: (env.GATEWAY_ADMIN_TOKEN || env.ADMIN_TOKEN || '').trim(),
     chatPlatforms: parseCsv(env.CHAT_PLATFORMS),
     chatChannels: parseCsv(env.CHAT_CHANNELS),
     voteMinSeconds,

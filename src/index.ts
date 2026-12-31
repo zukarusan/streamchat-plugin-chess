@@ -54,7 +54,10 @@ function logEngineEvent(ev: EngineEvent): void {
 
 async function main(): Promise<void> {
   const config = loadConfig();
-  const gateway = new GatewayClient({ baseUrl: config.gatewayHttpUrl });
+  const gateway = new GatewayClient({
+    baseUrl: config.gatewayHttpUrl,
+    adminToken: config.gatewayAdminToken,
+  });
   const ac = new AbortController();
 
   const onSignal = (sig: string) => {
