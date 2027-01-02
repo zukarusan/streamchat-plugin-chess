@@ -807,9 +807,9 @@ html, body {
   display: grid;
   grid-template-columns: repeat(8, 56px);
   grid-template-rows: repeat(8, 56px);
-  border-radius: 8px;
+  border-radius: 6px;
   overflow: hidden;
-  border: 2px solid rgba(255, 255, 255, 0.2);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.14);
 }
 
 .sq {
@@ -821,43 +821,99 @@ html, body {
 }
 
 .sq-light {
-  background: #e8dcc4;
-  color: #4f4636;
+  background: #ebecd0;
+  color: #739552;
 }
 
 .sq-dark {
-  background: #7b9669;
-  color: #f3f7ef;
+  background: #739552;
+  color: #ebecd0;
 }
 
 .sq-last.sq-light {
-  background: #f5e67a;
+  background: #f5f682;
 }
 
 .sq-last.sq-dark {
-  background: #bbc94b;
+  background: #b9ca43;
 }
 
-.piece {
-  font-size: 40px;
-  line-height: 1;
+.chess-board.theme-dark .sq-light {
+  background: #94a3b8;
+  color: #334155;
 }
 
-.piece-w {
-  color: #ffffff;
-  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
+.chess-board.theme-dark .sq-dark {
+  background: #475569;
+  color: #cbd5e1;
 }
 
-.piece-b {
-  color: #141820;
-  text-shadow: 0 1px 2px rgba(255, 255, 255, 0.35);
+.chess-board.theme-dark .sq-last.sq-light {
+  background: #b8be64;
+}
+
+.chess-board.theme-dark .sq-last.sq-dark {
+  background: #7f8939;
+}
+
+.piece-svg {
+  width: 86%;
+  height: 86%;
+  display: block;
+  pointer-events: none;
+  filter: drop-shadow(0 1.5px 1.5px rgba(0, 0, 0, 0.35));
+}
+
+.piece-w .p-body {
+  fill: #ffffff;
+  stroke: #1f1f1f;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.piece-w .p-detail {
+  fill: none;
+  stroke: #1f1f1f;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.piece-w .p-accent {
+  fill: #1f1f1f;
+  stroke: none;
+}
+
+.piece-b .p-body {
+  fill: #262522;
+  stroke: #111111;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.piece-b .p-detail {
+  fill: none;
+  stroke: #d9d9d9;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.piece-b .p-accent {
+  fill: #d9d9d9;
+  stroke: none;
 }
 
 .coord {
   position: absolute;
+  z-index: 2;
   font-size: 10px;
   font-weight: 700;
-  opacity: 0.78;
+  line-height: 1;
+  opacity: 0.92;
+  pointer-events: none;
 }
 
 .coord-rank {
@@ -1003,9 +1059,64 @@ html, body {
 export const OVERLAY_JS = `(function () {
   'use strict';
 
-  var PIECE_GLYPHS = {
-    K: '\\u2654', Q: '\\u2655', R: '\\u2656', B: '\\u2657', N: '\\u2658', P: '\\u2659',
-    k: '\\u265A', q: '\\u265B', r: '\\u265C', b: '\\u265D', n: '\\u265E', p: '\\u265F'
+  var SVG_NS = 'http://www.w3.org/2000/svg';
+  var PIECE_SHAPES = {
+    p: [
+      ['path', { d: 'M 11.5 38.5 C 11.5 35.5 14 33 17.5 31.5 C 18.8 27.5 19.2 24.5 18 22.5 L 27 22.5 C 25.8 24.5 26.2 27.5 27.5 31.5 C 31 33 33.5 35.5 33.5 38.5 Z' }, 'p-body'],
+      ['rect', { x: '16.5', y: '19.5', width: '12', height: '3.2', rx: '1.6' }, 'p-body'],
+      ['circle', { cx: '22.5', cy: '14.5', r: '5' }, 'p-body'],
+      ['path', { d: 'M 18 21.1 L 27 21.1' }, 'p-detail'],
+      ['path', { d: 'M 14.5 35.5 L 30.5 35.5' }, 'p-detail']
+    ],
+    r: [
+      ['rect', { x: '9.5', y: '35.5', width: '26', height: '3.5', rx: '1' }, 'p-body'],
+      ['rect', { x: '12', y: '32', width: '21', height: '3.5', rx: '0.8' }, 'p-body'],
+      ['polygon', { points: '14,32 15.2,17.5 29.8,17.5 31,32' }, 'p-body'],
+      ['path', { d: 'M 11.5 17.5 L 11.5 9.5 L 15.8 9.5 L 15.8 12.8 L 19.8 12.8 L 19.8 9.5 L 25.2 9.5 L 25.2 12.8 L 29.2 12.8 L 29.2 9.5 L 33.5 9.5 L 33.5 17.5 Z' }, 'p-body'],
+      ['path', { d: 'M 14.2 17.5 L 30.8 17.5' }, 'p-detail'],
+      ['path', { d: 'M 13.5 32 L 31.5 32' }, 'p-detail'],
+      ['path', { d: 'M 11.5 35.5 L 33.5 35.5' }, 'p-detail']
+    ],
+    n: [
+      ['rect', { x: '9.5', y: '35.5', width: '26', height: '3.5', rx: '1' }, 'p-body'],
+      ['path', { d: 'M 13.5 35.5 C 13.5 29.5 18 26.5 20.5 23.5 L 14.5 25.5 C 12.2 26 10.2 24.4 10.5 22.2 L 12.5 17.5 C 13.8 14.2 16.5 11.8 19.5 10.5 L 20.5 7 L 23.8 9.8 C 29.5 10.5 34.5 16.5 34.2 26.5 C 34 30.5 33 33.5 32.5 35.5 Z' }, 'p-body'],
+      ['path', { d: 'M 24.5 13 C 29 14.8 31.2 20 30.6 28.5' }, 'p-detail'],
+      ['path', { d: 'M 20.5 23.5 C 22 21.8 22.5 19.8 21.5 18.2' }, 'p-detail'],
+      ['path', { d: 'M 12 35.5 L 33 35.5' }, 'p-detail'],
+      ['circle', { cx: '17.5', cy: '15.2', r: '1.4' }, 'p-accent'],
+      ['circle', { cx: '13.2', cy: '22.4', r: '0.9' }, 'p-accent']
+    ],
+    b: [
+      ['path', { d: 'M 10.5 38.5 C 10.5 35.5 13.5 33.8 16.5 33 L 28.5 33 C 31.5 33.8 34.5 35.5 34.5 38.5 Z' }, 'p-body'],
+      ['path', { d: 'M 16.5 33 C 17.8 30 18.2 27.5 17.5 25.5 L 27.5 25.5 C 26.8 27.5 27.2 30 28.5 33 Z' }, 'p-body'],
+      ['path', { d: 'M 16.5 25.5 C 13.2 22.2 13.5 15.5 22.5 10.2 C 31.5 15.5 31.8 22.2 28.5 25.5 Z' }, 'p-body'],
+      ['circle', { cx: '22.5', cy: '8.2', r: '2.4' }, 'p-body'],
+      ['path', { d: 'M 22.5 14.5 L 22.5 21.5' }, 'p-detail'],
+      ['path', { d: 'M 19.5 17.8 L 25.5 17.8' }, 'p-detail'],
+      ['path', { d: 'M 16.5 25.5 L 28.5 25.5' }, 'p-detail'],
+      ['path', { d: 'M 14.5 35.5 L 30.5 35.5' }, 'p-detail']
+    ],
+    q: [
+      ['path', { d: 'M 14.5 32 L 8.5 14.5 L 16.5 22 L 15 11.5 L 20.5 21 L 22.5 10.5 L 24.5 21 L 30 11.5 L 28.5 22 L 36.5 14.5 L 30.5 32 Z' }, 'p-body'],
+      ['path', { d: 'M 11.5 38.5 C 11.5 35.5 13 33.5 15 32 L 30 32 C 32 33.5 33.5 35.5 33.5 38.5 Z' }, 'p-body'],
+      ['circle', { cx: '8', cy: '13.5', r: '2' }, 'p-body'],
+      ['circle', { cx: '14.8', cy: '10.2', r: '2' }, 'p-body'],
+      ['circle', { cx: '22.5', cy: '9', r: '2.2' }, 'p-body'],
+      ['circle', { cx: '30.2', cy: '10.2', r: '2' }, 'p-body'],
+      ['circle', { cx: '37', cy: '13.5', r: '2' }, 'p-body'],
+      ['path', { d: 'M 14.2 28.5 C 18.5 27.2 26.5 27.2 30.8 28.5' }, 'p-detail'],
+      ['path', { d: 'M 14.5 32 C 18.5 30.8 26.5 30.8 30.5 32' }, 'p-detail'],
+      ['path', { d: 'M 13.5 35.5 C 18 34.4 27 34.4 31.5 35.5' }, 'p-detail']
+    ],
+    k: [
+      ['path', { d: 'M 20.8 5.5 L 24.2 5.5 L 24.2 8.2 L 26.8 8.2 L 26.8 11.2 L 24.2 11.2 L 24.2 16.5 L 20.8 16.5 L 20.8 11.2 L 18.2 11.2 L 18.2 8.2 L 20.8 8.2 Z' }, 'p-body'],
+      ['path', { d: 'M 13.5 31.5 C 9 25.8 8.5 18.2 13 15.2 C 16.8 12.8 20.5 14.5 22.5 17 C 24.5 14.5 28.2 12.8 32 15.2 C 36.5 18.2 36 25.8 31.5 31.5 Z' }, 'p-body'],
+      ['path', { d: 'M 11.5 38.5 C 11.5 35.2 12.8 33 14.5 31.5 L 30.5 31.5 C 32.2 33 33.5 35.2 33.5 38.5 Z' }, 'p-body'],
+      ['path', { d: 'M 22.5 17 L 22.5 28.5' }, 'p-detail'],
+      ['path', { d: 'M 14.5 28.5 C 18.5 27 26.5 27 30.5 28.5' }, 'p-detail'],
+      ['path', { d: 'M 14.5 32 C 18.5 30.6 26.5 30.6 30.5 32' }, 'p-detail'],
+      ['path', { d: 'M 13.5 35.5 C 18 34.3 27 34.3 31.5 35.5' }, 'p-detail']
+    ]
   };
   var FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
   var MAX_POPUPS = ${MAX_POPUPS};
@@ -1035,6 +1146,10 @@ export const OVERLAY_JS = `(function () {
   var hideBoard = params.get('board') === '0';
   if (hideBoard && rootEl) {
     rootEl.classList.add('board-hidden');
+  }
+  var themeParam = (params.get('theme') || '').trim().toLowerCase();
+  if (themeParam === 'dark' && boardEl) {
+    boardEl.classList.add('theme-dark');
   }
   var ttsParam = params.get('tts');
   var ttsQueryOverride = ttsParam === '0' ? false : ttsParam === '1' ? true : null;
@@ -1205,13 +1320,37 @@ export const OVERLAY_JS = `(function () {
         var ch = line[i];
         if (ch >= '1' && ch <= '8') {
           col += parseInt(ch, 10);
-        } else if (PIECE_GLYPHS[ch]) {
+        } else if (Object.prototype.hasOwnProperty.call(PIECE_SHAPES, ch.toLowerCase())) {
           grid[row][col] = ch;
           col += 1;
         }
       }
     }
     return grid;
+  }
+
+  function createPieceSvg(piece) {
+    var key = piece.toLowerCase();
+    var specs = Object.prototype.hasOwnProperty.call(PIECE_SHAPES, key) ? PIECE_SHAPES[key] : null;
+    if (!specs) return null;
+    var isWhite = piece === piece.toUpperCase();
+    var svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 45 45');
+    svg.setAttribute('class', 'piece-svg ' + (isWhite ? 'piece-w' : 'piece-b'));
+    svg.setAttribute('aria-hidden', 'true');
+    for (var i = 0; i < specs.length; i++) {
+      var spec = specs[i];
+      var el = document.createElementNS(SVG_NS, spec[0]);
+      var attrs = spec[1];
+      for (var attr in attrs) {
+        if (Object.prototype.hasOwnProperty.call(attrs, attr)) {
+          el.setAttribute(attr, attrs[attr]);
+        }
+      }
+      el.setAttribute('class', spec[2]);
+      svg.appendChild(el);
+    }
+    return svg;
   }
 
   function renderBoard() {
@@ -1250,11 +1389,10 @@ export const OVERLAY_JS = `(function () {
 
         var piece = grid[boardRow][boardCol];
         if (piece) {
-          var pEl = document.createElement('span');
-          var isWhite = piece === piece.toUpperCase();
-          pEl.className = 'piece ' + (isWhite ? 'piece-w' : 'piece-b');
-          pEl.textContent = PIECE_GLYPHS[piece];
-          cell.appendChild(pEl);
+          var pEl = createPieceSvg(piece);
+          if (pEl) {
+            cell.appendChild(pEl);
+          }
         }
         boardEl.appendChild(cell);
       }
