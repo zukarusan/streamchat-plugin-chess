@@ -73,13 +73,30 @@ describe('overlay static safety & asset checks', () => {
       const css = await cssRes.text();
       expect(css).toContain('background: transparent');
       expect(css).toContain('.board-hidden');
+      expect(css).toContain('#ebecd0');
+      expect(css).toContain('#739552');
+      expect(css).toContain('#f5f682');
+      expect(css).toContain('#b9ca43');
+      expect(css).toContain('.theme-dark');
+      expect(css).toContain('border-radius: 6px');
+      expect(css).toContain('drop-shadow');
 
       const jsRes = await fetch(`${server.url}/overlay.js`);
       expect(jsRes.status).toBe(200);
       expect(jsRes.headers.get('content-type')).toContain('application/javascript');
       const js = await jsRes.text();
       expect(js).toContain("params.get('board') === '0'");
+      expect(js).toContain("params.get('theme')");
+      expect(js).toContain("'theme-dark'");
       expect(js).toContain("params.get('tts')");
+      expect(js).toContain("http://www.w3.org/2000/svg");
+      expect(js).toContain('createElementNS');
+      expect(js).toContain('0 0 45 45');
+      expect(js).toContain('coord-rank');
+      expect(js).toContain('coord-file');
+      for (const pieceKey of ['p:', 'r:', 'n:', 'b:', 'q:', 'k:']) {
+        expect(js).toContain(pieceKey);
+      }
       expect(js).toContain('formatSanForSpeech');
       expect(js).toContain('speechSynthesis');
       expect(js).toContain('SpeechSynthesisUtterance');

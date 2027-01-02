@@ -84,9 +84,9 @@ See [`.env.example`](.env.example). Never commit secrets (`LICHESS_TOKEN`) or br
 Set `PLUGIN_OVERLAY_PORT=18082` (and optionally `OVERLAY_MATCH_TITLE`) to serve a read-only, loopback-bound OBS Browser Source overlay:
 
 - Add **one** OBS Browser Source pointing to `http://127.0.0.1:18082/overlay` (e.g. `1080×700`, transparent background).
-- Displays the full match lifecycle banner (`idle`, `starting`, `matchmaking`, `waiting_turn`, `voting`, `submitting`, `game_over`, `new_game_voting`, `rematch`), time control, voting countdown bar, live rendered 8×8 FEN chessboard (oriented to the plugin's color with last-move highlighting), live viewer vote pop-ups, running move/new-game tally, empty-window retry notice, and game-over/rematch announcements.
+- Displays the full match lifecycle banner (`idle`, `starting`, `matchmaking`, `waiting_turn`, `voting`, `submitting`, `game_over`, `new_game_voting`, `rematch`), time control, voting countdown bar, live rendered 8×8 FEN chessboard (green-cream theme with contrasting coordinates, inline Staunton SVG pieces, orientation to the plugin's color, and last-move highlighting), live viewer vote pop-ups, running move/new-game tally, empty-window retry notice, and game-over/rematch announcements.
 - Speaks concise, non-overlapping voice announcements via browser `window.speechSynthesis` (turn open, throttled empty-window nudges, every chat & opponent move in spoken chess notation, game over, and new-game time-control voting). Controlled by `OVERLAY_TTS_ENABLED` (default `true`) and overridable per browser source via `?tts=0` or `?tts=1`.
-- Append `?board=0` (`http://127.0.0.1:18082/overlay?board=0`) if you already capture the board separately and only want the transparent top banner + side vote pop-ups/tally.
+- Query params: append `?board=0` (`http://127.0.0.1:18082/overlay?board=0`) to hide the board and keep only the banner + side vote pop-ups/tally, `?theme=dark` to switch the chessboard from the default green-cream palette to a dark slate theme, or `?tts=0` / `?tts=1` to override voice announcements.
 - Runs as a separate read-only loopback server (`GET`/`HEAD` only, strict `Host`/`Origin`/`Sec-Fetch-Site` guards, strict CSP without `'unsafe-inline'`, safe `textContent`-only DOM updates, zero secrets exposed, and zero Playwright DOM injection into Chess.com).
 
 ## Runtime Control Server
