@@ -1,10 +1,11 @@
 import type { BoardAdapter, GameState, TimeControl } from './adapters/types.ts';
-import type { GatewayClient, GatewayFilter } from './gateway.ts';
-import { tallyVotes, type WinningMove } from './vote.ts';
+import type { ChatMessage, GatewayClient, GatewayFilter, RecordWindowOptions } from './gateway.ts';
+import { VoteTracker, type WinningMove } from './vote.ts';
 
 export type MatchPhase =
   | 'idle'
   | 'starting'
+  | 'matchmaking'
   | 'waiting_turn'
   | 'voting'
   | 'submitting'
@@ -21,9 +22,13 @@ export interface EngineConfig {
   rematch: boolean;
 }
 
+export type TallyEntry = WinningMove;
+
 export type EngineEvent =
   | { type: 'phase'; phase: MatchPhase; previewUrl?: string; state?: GameState }
   | { type: 'vote_window_start'; durationSeconds: number; fen: string }
+  | { type: 'vote_popup'; username: string; platform: string; san: string; uci: string }
+  | { type: 'tally'; entries: TallyEntry[]; validVotes: number }
   | { type: 'empty_window'; durationSeconds: number }
   | { type: 'move_submitted'; move: WinningMove; state: GameState }
   | { type: 'game_over'; state: GameState };
@@ -33,6 +38,7 @@ export interface MatchEngineOptions {
   gateway: Pick<GatewayClient, 'recordWindow'>;
   config: EngineConfig;
   rng?: () => number;
+  liveVotePreview?: boolean;
   onEvent?: (event: EngineEvent) => void;
 }
 
@@ -52,6 +58,7 @@ export class MatchEngine {
   private readonly gateway: Pick<GatewayClient, 'recordWindow'>;
   private readonly config: EngineConfig;
   private readonly rng: () => number;
+  private readonly liveVotePreview: boolean;
   private readonly onEvent?: (event: EngineEvent) => void;
 
   constructor(opts: MatchEngineOptions) {
@@ -59,6 +66,7 @@ export class MatchEngine {
     this.gateway = opts.gateway;
     this.config = opts.config;
     this.rng = opts.rng ?? Math.random;
+    this.liveVotePreview = opts.liveVotePreview ?? Boolean(opts.onEvent);
     this.onEvent = opts.onEvent;
   }
 
@@ -84,7 +92,11 @@ export class MatchEngine {
 
     try {
       this.setPhase('starting');
-      let state = await this.adapter.startMatch(this.config.timeControl, signal);
+      let state = await this.adapter.startMatch(this.config.timeControl, signal, (adapterPhase) => {
+        if (adapterPhase === 'matchmaking') {
+          this.setPhase('matchmaking');
+        }
+      });
 
       while (!signal?.aborted) {
         if (state.status !== 'ongoing') {
@@ -95,8 +107,13 @@ export class MatchEngine {
             return 'game_over';
           }
           this.setPhase('rematch', state);
-          const next = await this.adapter.rematch(signal);
+          const next = await this.adapter.rematch(signal, (adapterPhase) => {
+            if (adapterPhase === 'matchmaking') {
+              this.setPhase('matchmaking', state);
+            }
+          });
           if (!next) {
+            this.setPhase('game_over', state);
             return 'game_over';
           }
           state = next;
@@ -109,6 +126,19 @@ export class MatchEngine {
           continue;
         }
 
+        if (this.adapter.isLive && !(await this.adapter.isLive())) {
+          if (signal?.aborted) break;
+          const refreshed = await this.adapter.getState();
+          if (signal?.aborted) break;
+          if (refreshed.status !== 'ongoing') {
+            state = refreshed;
+            continue;
+          }
+          this.setPhase('matchmaking', refreshed);
+          state = await this.adapter.waitForUpdate(signal);
+          continue;
+        }
+
         this.setPhase('voting', state);
         const durationSeconds = randomWindowSeconds(
           this.config.voteMinSeconds,
@@ -117,12 +147,43 @@ export class MatchEngine {
         );
         this.onEvent?.({ type: 'vote_window_start', durationSeconds, fen: state.fen });
 
-        const messages = await this.gateway.recordWindow(durationSeconds, filter, signal);
+        let recordOpts: RecordWindowOptions | undefined;
+        if (this.liveVotePreview && this.onEvent) {
+          const previewTracker = new VoteTracker(state.fen, this.config.votePrefix);
+          recordOpts = {
+            onChatMessage: (msg: ChatMessage) => {
+              const resolved = previewTracker.add(msg);
+              if (!resolved) return;
+              const snap = previewTracker.tally();
+              this.onEvent?.({
+                type: 'vote_popup',
+                username: msg.username,
+                platform: msg.platform,
+                san: resolved.san,
+                uci: resolved.uci,
+              });
+              this.onEvent?.({
+                type: 'tally',
+                entries: snap.entries,
+                validVotes: snap.validVotes,
+              });
+            },
+          };
+        }
+
+        const messages = await this.gateway.recordWindow(durationSeconds, filter, signal, recordOpts);
         if (signal?.aborted) break;
 
-        const tally = tallyVotes(messages, state.fen, this.config.votePrefix);
+        const finalTracker = new VoteTracker(state.fen, this.config.votePrefix);
+        for (const msg of messages) {
+          if (msg) finalTracker.add(msg);
+        }
+        const tally = finalTracker.tally();
+        this.onEvent?.({ type: 'tally', entries: tally.entries, validVotes: tally.validVotes });
+
         if (!tally.winner) {
           this.onEvent?.({ type: 'empty_window', durationSeconds });
+          state = await this.adapter.getState();
           continue;
         }
 

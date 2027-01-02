@@ -14,15 +14,32 @@ interface Rec {
   messages: unknown[];
 }
 
+interface SseSub {
+  ctl: ReadableStreamDefaultController<Uint8Array>;
+  eventFilter: string | null;
+}
+
 /** Minimal stand-in for streamchat-gateway: only the endpoints src/gateway.ts uses. */
 export function createFakeGateway(opts: FakeGatewayOptions = {}) {
   const prefix = opts.prefix ?? '!move ';
   const log = opts.log ?? ((l: string) => console.log(l));
   const recs = new Map<string, Rec>();
-  const subs = new Set<ReadableStreamDefaultController<Uint8Array>>();
+  const subs = new Set<SseSub>();
   const enc = new TextEncoder();
   let seq = 0;
   let viewer = 0;
+
+  const broadcast = (eventName: string, payload: unknown) => {
+    const chunk = enc.encode(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+    for (const s of subs) {
+      if (s.eventFilter && s.eventFilter !== eventName) continue;
+      try {
+        s.ctl.enqueue(chunk);
+      } catch {
+        subs.delete(s);
+      }
+    }
+  };
 
   const publish = (r: Rec) => {
     const msg = {
@@ -35,14 +52,7 @@ export function createFakeGateway(opts: FakeGatewayOptions = {}) {
       timestamp: new Date().toISOString(),
       meta: { recording_id: r.id, messages_json: JSON.stringify(r.messages) },
     };
-    const chunk = enc.encode(`event: recording\ndata: ${JSON.stringify(msg)}\n\n`);
-    for (const c of subs) {
-      try {
-        c.enqueue(chunk);
-      } catch {
-        subs.delete(c);
-      }
-    }
+    broadcast('recording', msg);
   };
 
   /** Inject a chat line into every open recording window. Returns false if none open. */
@@ -56,18 +66,20 @@ export function createFakeGateway(opts: FakeGatewayOptions = {}) {
       return false;
     }
     const username = user || `viewer${++viewer}`;
+    const chatMsg = {
+      id: `m${++seq}`,
+      platform: 'fake',
+      channel: 'fake',
+      user_id: username,
+      username,
+      text,
+      event: 'chat',
+      timestamp: new Date().toISOString(),
+    };
     for (const r of open) {
-      r.messages.push({
-        id: `m${++seq}`,
-        platform: 'fake',
-        channel: 'fake',
-        user_id: username,
-        username,
-        text,
-        event: 'message',
-        timestamp: new Date().toISOString(),
-      });
+      r.messages.push(chatMsg);
     }
+    broadcast('chat', chatMsg);
     log(`[fake-gateway] vote ${username}: ${text} -> ${open.map((r) => r.id).join(',')}`);
     return true;
   };
@@ -113,15 +125,16 @@ export function createFakeGateway(opts: FakeGatewayOptions = {}) {
         return r ? Response.json(r) : new Response('not found', { status: 404 });
       }
       if (req.method === 'GET' && path === '/v1/chats/stream') {
-        let ctl!: ReadableStreamDefaultController<Uint8Array>;
+        const eventFilter = url.searchParams.get('event')?.trim() || null;
+        let sub!: SseSub;
         const stream = new ReadableStream<Uint8Array>({
           start(c) {
-            ctl = c;
-            subs.add(c);
+            sub = { ctl: c, eventFilter };
+            subs.add(sub);
             c.enqueue(enc.encode(': connected\n\n'));
           },
           cancel() {
-            subs.delete(ctl);
+            subs.delete(sub);
           },
         });
         return new Response(stream, {

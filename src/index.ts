@@ -5,6 +5,7 @@ import { loadConfig, type Config } from './config.ts';
 import { RuntimeController, startControlServer } from './control.ts';
 import { MatchEngine, type EngineEvent } from './engine.ts';
 import { GatewayClient } from './gateway.ts';
+import { OverlayHub, startOverlayServer, type OverlayServerHandle } from './overlay.ts';
 
 function createAdapter(config: Config): BoardAdapter {
   if (config.boardAdapter === 'chesscom') {
@@ -35,6 +36,9 @@ function logEngineEvent(ev: EngineEvent): void {
       break;
     case 'vote_window_start':
       console.log(`[chess] voting open for ${ev.durationSeconds}s`);
+      break;
+    case 'vote_popup':
+    case 'tally':
       break;
     case 'empty_window':
       console.log(`[chess] no valid votes in ${ev.durationSeconds}s window, retrying`);
@@ -67,38 +71,69 @@ async function main(): Promise<void> {
   process.on('SIGINT', () => onSignal('SIGINT'));
   process.on('SIGTERM', () => onSignal('SIGTERM'));
 
-  if (config.controlPort !== null) {
-    const controller = new RuntimeController({
-      config,
-      createAdapter,
-      gateway,
-      onEvent: logEngineEvent,
+  let overlayHub: OverlayHub | null = null;
+  let overlayServer: OverlayServerHandle | null = null;
+  if (config.overlayPort !== null) {
+    overlayHub = new OverlayHub({
+      matchTitle: config.overlayMatchTitle,
+      timeControl: config.timeControl,
+      boardAdapter: config.boardAdapter,
+      votePrefix: config.votePrefix,
     });
-    const server = startControlServer({
-      host: config.controlHost,
-      port: config.controlPort,
-      token: config.controlToken,
-      controller,
+    overlayServer = startOverlayServer({
+      host: config.overlayHost,
+      port: config.overlayPort,
+      hub: overlayHub,
     });
-    console.log(`[chess] control server listening on ${server.url}`);
-    try {
-      await controller.start(ac.signal);
-    } finally {
-      await server.stop();
-      await controller.stop();
-    }
-    return;
+    console.log(`[chess] overlay server listening on ${overlayServer.url}/overlay`);
   }
 
-  const adapter = createAdapter(config);
-  const engine = new MatchEngine({
-    adapter,
-    gateway,
-    config,
-    onEvent: logEngineEvent,
-  });
+  const handleEvent = (ev: EngineEvent) => {
+    logEngineEvent(ev);
+    overlayHub?.applyEvent(ev);
+  };
 
-  await engine.run(ac.signal);
+  try {
+    if (config.controlPort !== null) {
+      const controller = new RuntimeController({
+        config,
+        createAdapter,
+        gateway,
+        liveVotePreview: overlayHub !== null,
+        onEvent: handleEvent,
+        onAdapterSwitch: (adapterKind, timeControl) => {
+          overlayHub?.resetForAdapterSwitch(adapterKind, timeControl);
+        },
+      });
+      const server = startControlServer({
+        host: config.controlHost,
+        port: config.controlPort,
+        token: config.controlToken,
+        controller,
+      });
+      console.log(`[chess] control server listening on ${server.url}`);
+      try {
+        await controller.start(ac.signal);
+      } finally {
+        await server.stop();
+        await controller.stop();
+      }
+      return;
+    }
+
+    const adapter = createAdapter(config);
+    const engine = new MatchEngine({
+      adapter,
+      gateway,
+      config,
+      liveVotePreview: overlayHub !== null,
+      onEvent: handleEvent,
+    });
+
+    await engine.run(ac.signal);
+  } finally {
+    await overlayServer?.stop();
+  }
 }
 
 main().catch((err) => {

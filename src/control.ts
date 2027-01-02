@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import type { BoardAdapter } from './adapters/types.ts';
+import type { BoardAdapter, TimeControl } from './adapters/types.ts';
 import {
   parseBoardAdapter,
   validateControlHost,
@@ -38,7 +38,9 @@ export interface RuntimeControllerOptions {
   config: Config;
   createAdapter: AdapterFactory;
   gateway: Pick<GatewayClient, 'recordWindow'>;
+  liveVotePreview?: boolean;
   onEvent?: (event: EngineEvent) => void;
+  onAdapterSwitch?: (boardAdapter: BoardAdapterKind, timeControl: TimeControl) => void;
   onError?: (err: unknown) => void;
 }
 
@@ -46,7 +48,9 @@ export class RuntimeController {
   private readonly config: Config;
   private readonly createAdapter: AdapterFactory;
   private readonly gateway: Pick<GatewayClient, 'recordWindow'>;
+  private readonly liveVotePreview?: boolean;
   private readonly onEvent?: (event: EngineEvent) => void;
+  private readonly onAdapterSwitch?: (boardAdapter: BoardAdapterKind, timeControl: TimeControl) => void;
   private readonly onError: (err: unknown) => void;
 
   private runAbort: AbortController | null = null;
@@ -68,7 +72,9 @@ export class RuntimeController {
     };
     this.createAdapter = opts.createAdapter;
     this.gateway = opts.gateway;
+    this.liveVotePreview = opts.liveVotePreview;
     this.onEvent = opts.onEvent;
+    this.onAdapterSwitch = opts.onAdapterSwitch;
     this.onError =
       opts.onError ??
       ((err) => {
@@ -210,9 +216,10 @@ export class RuntimeController {
       if (this.stopped) {
         await nextAdapterInstance.close().catch(() => {});
       } else {
-        this.launchRun(nextConfig, nextAdapterInstance);
         this.config.boardAdapter = nextAdapter;
         this.config.chesscomAckTosRisk = nextAck;
+        this.onAdapterSwitch?.(nextAdapter, nextConfig.timeControl);
+        this.launchRun(nextConfig, nextAdapterInstance);
       }
     } finally {
       this.switching = false;
@@ -238,6 +245,7 @@ export class RuntimeController {
       adapter,
       gateway: this.gateway,
       config: cfg,
+      liveVotePreview: this.liveVotePreview,
       onEvent: (ev) => {
         if (this.runAbort === ac && ev.type === 'phase') {
           this.phase = ev.phase;
