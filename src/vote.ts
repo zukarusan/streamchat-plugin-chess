@@ -1,4 +1,5 @@
 import { Chess } from 'chess.js';
+import type { TimeControl } from './adapters/types.ts';
 import type { ChatMessage } from './gateway.ts';
 
 export interface WinningMove {
@@ -177,4 +178,105 @@ export function tallyVotes(messages: ChatMessage[], fen: string, prefix = ''): T
   }
   const { winner, counts, validVotes } = tracker.tally();
   return { winner, counts, validVotes };
+}
+
+const TIME_CONTROL_SET = new Set<TimeControl>(['bullet', 'blitz', 'rapid']);
+
+export interface TimeControlTallyEntry {
+  timeControl: TimeControl;
+  count: number;
+}
+
+export interface TimeControlTallyResult {
+  winner: TimeControlTallyEntry | null;
+  counts: Record<string, number>;
+  validVotes: number;
+  entries: TimeControlTallyEntry[];
+}
+
+export function parseTimeControlCommand(text: string): TimeControl | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const prefixed = /^!game(?:\s+(.*))?$/i.exec(trimmed);
+  const token = (prefixed ? (prefixed[1] ?? '').trim() : trimmed).toLowerCase();
+  if (!token || /\s/.test(token)) return null;
+  return TIME_CONTROL_SET.has(token as TimeControl) ? (token as TimeControl) : null;
+}
+
+interface TimeControlVoterEntry {
+  timestampMs: number;
+  order: number;
+  timeControl: TimeControl;
+}
+
+export class TimeControlVoteTracker {
+  private readonly latestByVoter = new Map<string, TimeControlVoterEntry>();
+  private nextOrder = 0;
+
+  add(msg: ChatMessage): TimeControl | null {
+    const order = this.nextOrder++;
+    const tc = parseTimeControlCommand(msg.text);
+    if (!tc) return null;
+
+    const userKey = msg.user_id?.trim() || msg.username.trim().toLowerCase();
+    if (!userKey) return null;
+    const voterKey = `${msg.platform.toLowerCase()}\0${userKey}`;
+    const timestampMs = parseTimestampMs(msg.timestamp);
+
+    const prev = this.latestByVoter.get(voterKey);
+    if (
+      !prev ||
+      timestampMs > prev.timestampMs ||
+      (timestampMs === prev.timestampMs && order > prev.order)
+    ) {
+      this.latestByVoter.set(voterKey, {
+        timestampMs,
+        order,
+        timeControl: tc,
+      });
+    }
+    return tc;
+  }
+
+  tally(): TimeControlTallyResult {
+    const votes = Array.from(this.latestByVoter.values()).sort(
+      (a, b) => a.timestampMs - b.timestampMs || a.order - b.order,
+    );
+
+    const counts: Record<string, number> = {};
+    const meta = new Map<
+      TimeControl,
+      { timeControl: TimeControl; count: number; firstTs: number; firstOrder: number }
+    >();
+
+    for (const v of votes) {
+      counts[v.timeControl] = (counts[v.timeControl] ?? 0) + 1;
+      const existing = meta.get(v.timeControl);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        meta.set(v.timeControl, {
+          timeControl: v.timeControl,
+          count: 1,
+          firstTs: v.timestampMs,
+          firstOrder: v.order,
+        });
+      }
+    }
+
+    const ranked = Array.from(meta.values()).sort(
+      (a, b) => b.count - a.count || a.firstTs - b.firstTs || a.firstOrder - b.firstOrder,
+    );
+    const entries: TimeControlTallyEntry[] = ranked.map((c) => ({
+      timeControl: c.timeControl,
+      count: c.count,
+    }));
+
+    return {
+      winner: entries[0] ?? null,
+      counts,
+      validVotes: votes.length,
+      entries,
+    };
+  }
 }

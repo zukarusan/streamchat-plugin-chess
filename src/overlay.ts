@@ -1,6 +1,72 @@
 import type { Color, GameState, GameStatus, TimeControl } from './adapters/types.ts';
 import { validateControlHost, type BoardAdapterKind } from './config.ts';
 import type { EngineEvent, MatchPhase, TallyEntry } from './engine.ts';
+import type { TimeControlTallyEntry } from './vote.ts';
+
+const SPEECH_PIECE_NAMES: Record<string, string> = {
+  K: 'King',
+  Q: 'Queen',
+  R: 'Rook',
+  B: 'Bishop',
+  N: 'Knight',
+  k: 'King',
+  q: 'Queen',
+  r: 'Rook',
+  b: 'Bishop',
+  n: 'Knight',
+};
+
+/** Converts chess SAN (with optional UCI fallback) into concise spoken English for TTS. */
+export function formatSanForSpeech(san: string, uci?: string): string {
+  let raw = typeof san === 'string' ? san.trim() : '';
+  if (!raw && typeof uci === 'string') {
+    const u = uci.trim().toLowerCase();
+    if (/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(u)) {
+      const promoUci = u.length === 5 ? ` promotes to ${SPEECH_PIECE_NAMES[u[4]!] ?? u[4]}` : '';
+      return `${u.slice(0, 2)} to ${u.slice(2, 4)}${promoUci}`;
+    }
+  }
+  if (!raw) return '';
+
+  let suffix = '';
+  if (raw.endsWith('#')) {
+    suffix = ', checkmate';
+    raw = raw.slice(0, -1);
+  } else if (raw.endsWith('+')) {
+    suffix = ', check';
+    raw = raw.slice(0, -1);
+  }
+
+  if (/^(?:O-O-O|0-0-0)$/i.test(raw)) {
+    return `Castle queenside${suffix}`;
+  }
+  if (/^(?:O-O|0-0)$/i.test(raw)) {
+    return `Castle kingside${suffix}`;
+  }
+
+  let promoText = '';
+  const promoMatch = /=([QRBN])$/i.exec(raw);
+  if (promoMatch) {
+    promoText = ` promotes to ${SPEECH_PIECE_NAMES[promoMatch[1]!.toUpperCase()] ?? promoMatch[1]}`;
+    raw = raw.slice(0, -2);
+  }
+
+  if (/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(raw)) {
+    const promoUci = raw.length === 5 ? ` promotes to ${SPEECH_PIECE_NAMES[raw[4]!] ?? raw[4]}` : '';
+    return `${raw.slice(0, 2)} to ${raw.slice(2, 4)}${promoUci}${promoText}${suffix}`;
+  }
+
+  const m = /^([KQRBN])?([a-h]?[1-8]?)(x)?([a-h][1-8])$/.exec(raw);
+  if (!m) {
+    return `${raw}${promoText}${suffix}`;
+  }
+  const parts: string[] = [];
+  if (m[1]) parts.push(SPEECH_PIECE_NAMES[m[1]] ?? m[1]);
+  if (m[2]) parts.push(m[2]);
+  if (m[3]) parts.push('takes');
+  parts.push(m[4]!);
+  return `${parts.join(' ')}${promoText}${suffix}`;
+}
 
 export const MAX_OVERLAY_CLIENTS = 16;
 export const MAX_POPUPS = 8;
@@ -40,10 +106,13 @@ export interface OverlaySnapshot {
   countdownSeconds: number;
   popups: OverlayVotePopup[];
   tally: OverlayTallyEntry[];
+  newGameTally: TimeControlTallyEntry[];
   validVotes: number;
   lastMove: OverlayTallyEntry | null;
+  lastOpponentMove: { uci: string; san: string } | null;
   emptyWindow: { durationSeconds: number } | null;
   rematchStatus: string | null;
+  ttsEnabled: boolean;
 }
 
 export interface OverlayHubOptions {
@@ -51,6 +120,7 @@ export interface OverlayHubOptions {
   timeControl: TimeControl;
   boardAdapter: BoardAdapterKind;
   votePrefix?: string;
+  ttsEnabled?: boolean;
   keepaliveMs?: number;
   now?: () => number;
 }
@@ -94,10 +164,13 @@ export class OverlayHub {
       countdownSeconds: 0,
       popups: [],
       tally: [],
+      newGameTally: [],
       validVotes: 0,
       lastMove: null,
+      lastOpponentMove: null,
       emptyWindow: null,
       rematchStatus: null,
+      ttsEnabled: opts.ttsEnabled ?? true,
     };
   }
 
@@ -110,12 +183,18 @@ export class OverlayHub {
       this.snapshot.voteEndsAtMs !== null
         ? Math.max(0, Math.ceil((this.snapshot.voteEndsAtMs - this.now()) / 1000))
         : 0;
+    const isVotingPhase =
+      this.snapshot.phase === 'voting' || this.snapshot.phase === 'new_game_voting';
     return {
       ...this.snapshot,
-      countdownSeconds: this.snapshot.phase === 'voting' ? remaining : 0,
+      countdownSeconds: isVotingPhase ? remaining : 0,
       popups: this.snapshot.popups.map((p) => ({ ...p })),
       tally: this.snapshot.tally.map((t) => ({ ...t })),
+      newGameTally: this.snapshot.newGameTally.map((t) => ({ ...t })),
       lastMove: this.snapshot.lastMove ? { ...this.snapshot.lastMove } : null,
+      lastOpponentMove: this.snapshot.lastOpponentMove
+        ? { ...this.snapshot.lastOpponentMove }
+        : null,
       emptyWindow: this.snapshot.emptyWindow ? { ...this.snapshot.emptyWindow } : null,
     };
   }
@@ -150,11 +229,20 @@ export class OverlayHub {
           this.snapshot.emptyWindow = null;
           this.snapshot.popups = [];
           this.snapshot.tally = [];
+          this.snapshot.newGameTally = [];
           this.snapshot.validVotes = 0;
           if (ev.phase === 'starting' || ev.phase === 'idle') {
             this.snapshot.rematchStatus = null;
             this.snapshot.lastMove = null;
+            this.snapshot.lastOpponentMove = null;
           }
+        } else if (ev.phase === 'new_game_voting') {
+          this.snapshot.emptyWindow = null;
+          this.snapshot.rematchStatus = null;
+          this.snapshot.popups = [];
+          this.snapshot.tally = [];
+          this.snapshot.newGameTally = [];
+          this.snapshot.validVotes = 0;
         } else if (
           ev.phase === 'waiting_turn' ||
           ev.phase === 'voting' ||
@@ -231,6 +319,15 @@ export class OverlayHub {
         });
         break;
       }
+      case 'opponent_move': {
+        this.snapshot.lastOpponentMove = { ...ev.move };
+        this.applyGameState(ev.state);
+        this.broadcast('opponent_move', {
+          move: { ...ev.move },
+          snapshot: this.getSnapshot(),
+        });
+        break;
+      }
       case 'game_over': {
         this.snapshot.phase = 'game_over';
         this.snapshot.voteEndsAtMs = null;
@@ -241,6 +338,64 @@ export class OverlayHub {
         this.broadcast('game_over', {
           status: ev.state.status,
           winner: ev.state.winner ?? null,
+          snapshot: this.getSnapshot(),
+        });
+        break;
+      }
+      case 'new_game_vote_window_start': {
+        this.snapshot.phase = 'new_game_voting';
+        this.snapshot.voteDurationSeconds = ev.durationSeconds;
+        this.snapshot.voteEndsAtMs = nowMs + ev.durationSeconds * 1000;
+        this.snapshot.countdownSeconds = ev.durationSeconds;
+        this.snapshot.popups = [];
+        this.snapshot.tally = [];
+        this.snapshot.newGameTally = [];
+        this.snapshot.validVotes = 0;
+        this.snapshot.emptyWindow = null;
+        this.snapshot.rematchStatus = null;
+        this.broadcast('new_game_vote_window_start', {
+          durationSeconds: ev.durationSeconds,
+          voteEndsAtMs: this.snapshot.voteEndsAtMs,
+          countdownSeconds: ev.durationSeconds,
+          currentTimeControl: ev.currentTimeControl,
+        });
+        break;
+      }
+      case 'new_game_vote_popup': {
+        this.snapshot.emptyWindow = null;
+        const popup: OverlayVotePopup = {
+          id: ++this.popupSeq,
+          username: ev.username,
+          platform: ev.platform,
+          san: ev.timeControl,
+          uci: ev.timeControl,
+          atMs: nowMs,
+        };
+        this.snapshot.popups = [popup, ...this.snapshot.popups].slice(0, MAX_POPUPS);
+        this.broadcast('new_game_vote_popup', {
+          ...popup,
+          timeControl: ev.timeControl,
+        });
+        break;
+      }
+      case 'new_game_tally': {
+        this.snapshot.newGameTally = ev.entries.slice(0, MAX_TALLY_ROWS).map((e) => ({ ...e }));
+        this.snapshot.validVotes = ev.validVotes;
+        this.broadcast('new_game_tally', {
+          entries: this.snapshot.newGameTally,
+          validVotes: ev.validVotes,
+        });
+        break;
+      }
+      case 'new_game_selected': {
+        this.snapshot.timeControl = ev.timeControl;
+        this.snapshot.voteEndsAtMs = null;
+        this.snapshot.countdownSeconds = 0;
+        this.snapshot.rematchStatus = `Starting ${ev.timeControl} game...`;
+        this.broadcast('new_game_selected', {
+          timeControl: ev.timeControl,
+          votes: ev.votes,
+          fallback: ev.fallback,
           snapshot: this.getSnapshot(),
         });
         break;
@@ -268,10 +423,13 @@ export class OverlayHub {
       countdownSeconds: 0,
       popups: [],
       tally: [],
+      newGameTally: [],
       validVotes: 0,
       lastMove: null,
+      lastOpponentMove: null,
       emptyWindow: null,
       rematchStatus: null,
+      ttsEnabled: this.snapshot.ttsEnabled,
     };
     this.broadcast('snapshot', this.getSnapshot());
   }
@@ -543,6 +701,12 @@ html, body {
   background: rgba(34, 197, 94, 0.24);
   color: #bbf7d0;
   border-color: rgba(34, 197, 94, 0.55);
+}
+
+.badge-phase.phase-new_game_voting {
+  background: rgba(56, 189, 248, 0.24);
+  color: #bae6fd;
+  border-color: rgba(56, 189, 248, 0.55);
 }
 
 .badge-phase.phase-matchmaking,
@@ -872,6 +1036,22 @@ export const OVERLAY_JS = `(function () {
   if (hideBoard && rootEl) {
     rootEl.classList.add('board-hidden');
   }
+  var ttsParam = params.get('tts');
+  var ttsQueryOverride = ttsParam === '0' ? false : ttsParam === '1' ? true : null;
+
+  var PIECE_NAMES = {
+    K: 'King', Q: 'Queen', R: 'Rook', B: 'Bishop', N: 'Knight',
+    k: 'King', q: 'Queen', r: 'Rook', b: 'Bishop', n: 'Knight'
+  };
+  var EMPTY_NUDGE_COOLDOWN_MS = 20000;
+  var TTS_DEDUP_MS = 1500;
+  var lastSpokenText = '';
+  var lastSpokenAtMs = 0;
+  var lastEmptyNudgeAtMs = 0;
+  var lastOpponentMoveSpokenAtMs = 0;
+  var lastGameOverSpokenAtMs = 0;
+  var pendingUtterances = 0;
+  var speechEpoch = 0;
 
   var state = {
     matchTitle: 'Community Chess',
@@ -891,11 +1071,113 @@ export const OVERLAY_JS = `(function () {
     countdownSeconds: 0,
     popups: [],
     tally: [],
+    newGameTally: [],
     validVotes: 0,
     lastMove: null,
+    lastOpponentMove: null,
     emptyWindow: null,
-    rematchStatus: null
+    rematchStatus: null,
+    ttsEnabled: true
   };
+
+  function isTtsEnabled() {
+    if (ttsQueryOverride !== null) return ttsQueryOverride;
+    return Boolean(state.ttsEnabled);
+  }
+
+  function formatSanForSpeech(san, uci) {
+    var raw = typeof san === 'string' ? san.trim() : '';
+    if (!raw && typeof uci === 'string') {
+      var u = uci.trim().toLowerCase();
+      if (/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(u)) {
+        var promoUci = u.length === 5 ? ' promotes to ' + (PIECE_NAMES[u[4]] || u[4]) : '';
+        return u.slice(0, 2) + ' to ' + u.slice(2, 4) + promoUci;
+      }
+    }
+    if (!raw) return '';
+
+    var suffix = '';
+    if (raw.slice(-1) === '#') {
+      suffix = ', checkmate';
+      raw = raw.slice(0, -1);
+    } else if (raw.slice(-1) === '+') {
+      suffix = ', check';
+      raw = raw.slice(0, -1);
+    }
+
+    if (/^(?:O-O-O|0-0-0)$/i.test(raw)) {
+      return 'Castle queenside' + suffix;
+    }
+    if (/^(?:O-O|0-0)$/i.test(raw)) {
+      return 'Castle kingside' + suffix;
+    }
+
+    var promoText = '';
+    var promoMatch = /=([QRBN])$/i.exec(raw);
+    if (promoMatch) {
+      promoText = ' promotes to ' + (PIECE_NAMES[promoMatch[1].toUpperCase()] || promoMatch[1]);
+      raw = raw.slice(0, -2);
+    }
+
+    if (/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(raw)) {
+      var pUci = raw.length === 5 ? ' promotes to ' + (PIECE_NAMES[raw[4]] || raw[4]) : '';
+      return raw.slice(0, 2) + ' to ' + raw.slice(2, 4) + pUci + promoText + suffix;
+    }
+
+    var m = /^([KQRBN])?([a-h]?[1-8]?)(x)?([a-h][1-8])$/.exec(raw);
+    if (!m) {
+      return raw + promoText + suffix;
+    }
+    var parts = [];
+    if (m[1]) parts.push(PIECE_NAMES[m[1]] || m[1]);
+    if (m[2]) parts.push(m[2]);
+    if (m[3]) parts.push('takes');
+    parts.push(m[4]);
+    return parts.join(' ') + promoText + suffix;
+  }
+
+  function speakText(text, opts) {
+    var phrase = typeof text === 'string' ? text.trim() : '';
+    if (!phrase || !isTtsEnabled()) return;
+    if (
+      typeof window === 'undefined' ||
+      !('speechSynthesis' in window) ||
+      typeof SpeechSynthesisUtterance !== 'function'
+    ) {
+      return;
+    }
+    var nowMs = Date.now();
+    var allowQueue = Boolean(opts && opts.queue);
+    if (phrase === lastSpokenText && nowMs - lastSpokenAtMs < TTS_DEDUP_MS) {
+      return;
+    }
+    try {
+      var synth = window.speechSynthesis;
+      if (!allowQueue || pendingUtterances >= 2) {
+        speechEpoch += 1;
+        synth.cancel();
+        pendingUtterances = 0;
+      }
+      var myEpoch = speechEpoch;
+      var settled = false;
+      var utter = new SpeechSynthesisUtterance(phrase);
+      utter.lang = 'en-US';
+      utter.rate = 1.05;
+      pendingUtterances += 1;
+      var finish = function () {
+        if (settled || myEpoch !== speechEpoch) return;
+        settled = true;
+        if (pendingUtterances > 0) pendingUtterances -= 1;
+      };
+      utter.onend = finish;
+      utter.onerror = finish;
+      lastSpokenText = phrase;
+      lastSpokenAtMs = nowMs;
+      synth.speak(utter);
+    } catch (_err) {
+      // Ignore speech synthesis errors when browser audio is unavailable.
+    }
+  }
 
   function clearChildren(node) {
     while (node.firstChild) {
@@ -991,13 +1273,22 @@ export const OVERLAY_JS = `(function () {
 
   function renderCountdown() {
     if (!countdownRowEl || !countdownTimerEl || !countdownProgressEl) return;
+    var isNewGameVote = state.phase === 'new_game_voting';
     if (countdownLabelEl) {
-      var trimmedPrefix = typeof state.votePrefix === 'string' ? state.votePrefix.trim() : '';
-      countdownLabelEl.textContent = trimmedPrefix
-        ? 'Vote now! Type ' + trimmedPrefix + ' <SAN/UCI>'
-        : 'Type a move (e.g. e4, Nf3)';
+      if (isNewGameVote) {
+        countdownLabelEl.textContent = 'Vote next game: bullet, blitz, or rapid';
+      } else {
+        var trimmedPrefix = typeof state.votePrefix === 'string' ? state.votePrefix.trim() : '';
+        countdownLabelEl.textContent = trimmedPrefix
+          ? 'Vote now! Type ' + trimmedPrefix + ' <SAN/UCI>'
+          : 'Type a move (e.g. e4, Nf3)';
+      }
     }
-    if (state.phase !== 'voting' || !state.voteEndsAtMs || !state.voteDurationSeconds) {
+    if (
+      (state.phase !== 'voting' && !isNewGameVote) ||
+      !state.voteEndsAtMs ||
+      !state.voteDurationSeconds
+    ) {
       countdownRowEl.classList.add('is-hidden');
       countdownTimerEl.textContent = '0.0s';
       countdownProgressEl.value = 0;
@@ -1015,6 +1306,10 @@ export const OVERLAY_JS = `(function () {
   function renderAnnouncement() {
     if (!announcementEl) return;
     announcementEl.className = 'announcement';
+    if (state.phase === 'new_game_voting') {
+      announcementEl.textContent = 'Next game vote: type bullet, blitz, or rapid in chat';
+      return;
+    }
     if (state.phase === 'game_over') {
       var resultMsg = 'Game Over \\u2014 ' + String(state.status || 'finished');
       if (state.winner) {
@@ -1048,8 +1343,11 @@ export const OVERLAY_JS = `(function () {
     var total = Number(state.validVotes || 0);
     validVotesEl.textContent = String(total) + (total === 1 ? ' vote' : ' votes');
     clearChildren(tallyListEl);
-    var rows = Array.isArray(state.tally) ? state.tally.slice(0, MAX_TALLY) : [];
+    var isNewGameVote = state.phase === 'new_game_voting';
+    var source = isNewGameVote ? state.newGameTally : state.tally;
+    var rows = Array.isArray(source) ? source.slice(0, MAX_TALLY) : [];
     if (rows.length === 0) {
+      tallyEmptyEl.textContent = isNewGameVote ? 'Vote bullet, blitz, or rapid' : 'No votes yet';
       tallyEmptyEl.classList.remove('is-hidden');
       return;
     }
@@ -1064,7 +1362,9 @@ export const OVERLAY_JS = `(function () {
 
       var san = document.createElement('span');
       san.className = 'tally-san';
-      san.textContent = String(entry.san || entry.uci || '');
+      san.textContent = isNewGameVote
+        ? String(entry.timeControl || '').toUpperCase()
+        : String(entry.san || entry.uci || '');
 
       var cnt = document.createElement('span');
       cnt.className = 'tally-count';
@@ -1178,6 +1478,7 @@ export const OVERLAY_JS = `(function () {
   es.addEventListener('countdown', function (ev) {
     var data = safeParse(ev.data);
     if (!data) return;
+    var isEmptyRetry = Boolean(state.emptyWindow);
     state.phase = 'voting';
     state.rematchStatus = null;
     state.voteDurationSeconds = data.durationSeconds;
@@ -1188,6 +1489,10 @@ export const OVERLAY_JS = `(function () {
     state.tally = [];
     state.validVotes = 0;
     renderAll();
+    if (!isEmptyRetry) {
+      var afterOpp = Date.now() - lastOpponentMoveSpokenAtMs < 1500;
+      speakText('Your turn. Vote for your move.', { queue: afterOpp });
+    }
   });
   es.addEventListener('vote_popup', function (ev) {
     var data = safeParse(ev.data);
@@ -1212,6 +1517,11 @@ export const OVERLAY_JS = `(function () {
     state.emptyWindow = { durationSeconds: data.durationSeconds };
     renderCountdown();
     renderAnnouncement();
+    var nowMs = Date.now();
+    if (nowMs - lastEmptyNudgeAtMs >= EMPTY_NUDGE_COOLDOWN_MS) {
+      lastEmptyNudgeAtMs = nowMs;
+      speakText('No votes yet. Type a move in chat.');
+    }
   });
   es.addEventListener('move_submitted', function (ev) {
     var data = safeParse(ev.data);
@@ -1221,6 +1531,27 @@ export const OVERLAY_JS = `(function () {
     } else if (data.move) {
       state.lastMove = data.move;
       renderAll();
+    }
+    if (data.move) {
+      var spoken = formatSanForSpeech(data.move.san, data.move.uci);
+      if (spoken) speakText('Chat plays ' + spoken + '.');
+    }
+  });
+  es.addEventListener('opponent_move', function (ev) {
+    var data = safeParse(ev.data);
+    if (!data) return;
+    if (data.snapshot) {
+      applySnapshot(data.snapshot);
+    } else if (data.move) {
+      state.lastOpponentMove = data.move;
+      renderAll();
+    }
+    if (data.move) {
+      var spoken = formatSanForSpeech(data.move.san, data.move.uci);
+      if (spoken) {
+        lastOpponentMoveSpokenAtMs = Date.now();
+        speakText('Opponent plays ' + spoken + '.');
+      }
     }
   });
   es.addEventListener('game_over', function (ev) {
@@ -1232,6 +1563,64 @@ export const OVERLAY_JS = `(function () {
       state.phase = 'game_over';
       state.status = data.status || 'finished';
       state.winner = data.winner || null;
+      renderAll();
+    }
+    var statusText = String(data.status || state.status || 'finished');
+    var winnerText = data.winner || state.winner;
+    var phrase = 'Game over.';
+    if (winnerText) {
+      phrase +=
+        ' ' +
+        String(winnerText).charAt(0).toUpperCase() +
+        String(winnerText).slice(1) +
+        ' won by ' +
+        statusText +
+        '.';
+    } else if (statusText) {
+      phrase += ' ' + statusText + '.';
+    }
+    lastGameOverSpokenAtMs = Date.now();
+    speakText(phrase);
+  });
+  es.addEventListener('new_game_vote_window_start', function (ev) {
+    var data = safeParse(ev.data);
+    if (!data) return;
+    state.phase = 'new_game_voting';
+    state.rematchStatus = null;
+    state.emptyWindow = null;
+    state.voteDurationSeconds = data.durationSeconds;
+    state.voteEndsAtMs = data.voteEndsAtMs;
+    state.countdownSeconds = data.countdownSeconds;
+    state.popups = [];
+    state.tally = [];
+    state.newGameTally = [];
+    state.validVotes = 0;
+    renderAll();
+    var afterOver = Date.now() - lastGameOverSpokenAtMs < 2000;
+    speakText('Vote bullet, blitz, or rapid for the next game.', { queue: afterOver });
+  });
+  es.addEventListener('new_game_vote_popup', function (ev) {
+    var data = safeParse(ev.data);
+    if (!data) return;
+    state.emptyWindow = null;
+    state.popups = [data].concat(state.popups || []).slice(0, MAX_POPUPS);
+    renderPopups();
+  });
+  es.addEventListener('new_game_tally', function (ev) {
+    var data = safeParse(ev.data);
+    if (!data) return;
+    state.newGameTally = Array.isArray(data.entries) ? data.entries.slice(0, MAX_TALLY) : [];
+    state.validVotes = Number(data.validVotes || 0);
+    renderTally();
+  });
+  es.addEventListener('new_game_selected', function (ev) {
+    var data = safeParse(ev.data);
+    if (!data) return;
+    if (data.snapshot) {
+      applySnapshot(data.snapshot);
+    } else if (data.timeControl) {
+      state.timeControl = data.timeControl;
+      state.rematchStatus = 'Starting ' + String(data.timeControl) + ' game...';
       renderAll();
     }
   });

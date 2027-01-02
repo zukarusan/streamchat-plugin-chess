@@ -68,6 +68,8 @@ export const SELECTORS = {
   moveNodesFallback: '[data-ply] .node-highlight-content',
   clock: '.clock-component, [data-cy*="clock"], .clock-player-turn',
   gameOver: '.game-over-modal-content, .game-over-header-component',
+  resultMarkers:
+    '.game-over-modal-content, .game-over-header-component, .game-over-modal-subtitle, .game-result, .result-row, [data-cy*="game-over"]',
   promotion: (p: string) => `.promotion-piece.${p}, .promotion-piece.w${p}, .promotion-piece.b${p}`,
   rematch: /rematch/i,
   newGame: /new (game|\d+ min)/i,
@@ -87,6 +89,102 @@ export function mapGameOver(text: string): { status: GameStatus; winner?: Color 
   else if (t.includes('time')) status = 'timeout';
   else status = 'aborted';
   return { status, winner };
+}
+
+export interface ChessComGameOverSignals {
+  url: string;
+  orientation?: Color;
+  sanMoves?: readonly string[];
+  hasMoveList?: boolean;
+  gameOverText?: string;
+  resultTexts?: readonly string[];
+  hasPostGameButtons?: boolean;
+  hasInGameActions?: boolean;
+  topClockText?: string;
+  bottomClockText?: string;
+}
+
+const PRE_GAME_LOBBY_URL_RE = /\/play\/online(?:$|[/?#])/i;
+const ZERO_CLOCK_RE = /^0{1,2}:00(?:\.0)?$/;
+const WHITE_SCORE_RE = /(?:^|[\s(])1\s*-\s*0(?:$|[\s)])/;
+const BLACK_SCORE_RE = /(?:^|[\s(])0\s*-\s*1(?:$|[\s)])/;
+const DRAW_SCORE_RE = /(?:^|[\s(])(?:½\s*-\s*½|1\/2\s*-\s*1\/2)(?:$|[\s)])/;
+
+function mapResultMarker(text: string): { status: GameStatus; winner?: Color } | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const low = trimmed.toLowerCase();
+  const winner: Color | undefined =
+    low.includes('white won') || WHITE_SCORE_RE.test(trimmed)
+      ? 'white'
+      : low.includes('black won') || BLACK_SCORE_RE.test(trimmed)
+        ? 'black'
+        : undefined;
+
+  if (/\bcheckmate\b/.test(low)) return { status: 'checkmate', winner };
+  if (/\bresign(?:ed|ation)?\b/.test(low)) return { status: 'resign', winner };
+  if (/\b(?:timeout|out of time|on time)\b/.test(low)) return { status: 'timeout', winner };
+  if (
+    /\bdraw\s+by\b|\bstalemate\b|\binsufficient\s+material\b|\bthreefold\b|\brepetition\b|\b50-move\b|\bagreement\b/.test(
+      low,
+    ) ||
+    DRAW_SCORE_RE.test(trimmed)
+  ) {
+    return { status: 'draw' };
+  }
+  if (/\bgame\s+aborted\b|\baborted\b/.test(low)) return { status: 'aborted' };
+  if (/\bwon\s+by\b/.test(low)) {
+    const mapped = mapGameOver(trimmed);
+    return { status: mapped.status, winner: mapped.winner ?? winner };
+  }
+  if (winner) {
+    return { status: 'resign', winner };
+  }
+  return null;
+}
+
+export function detectChessComGameOver(
+  signals: ChessComGameOverSignals,
+): { status: GameStatus; winner?: Color } | null {
+  if (signals.gameOverText?.trim()) {
+    return mapGameOver(signals.gameOverText);
+  }
+
+  const isLobbyUrl = PRE_GAME_LOBBY_URL_RE.test(signals.url);
+  const isLiveGameUrl = LIVE_GAME_URL_RE.test(signals.url);
+  const inGameContext =
+    !isLobbyUrl &&
+    (isLiveGameUrl || (signals.sanMoves?.length ?? 0) > 0 || Boolean(signals.hasMoveList));
+
+  if (inGameContext) {
+    if (signals.resultTexts && signals.resultTexts.length > 0) {
+      for (const raw of signals.resultTexts) {
+        const matched = mapResultMarker(raw);
+        if (matched) return matched;
+      }
+    }
+
+    const topZero = ZERO_CLOCK_RE.test((signals.topClockText ?? '').trim());
+    const bottomZero = ZERO_CLOCK_RE.test((signals.bottomClockText ?? '').trim());
+    const hasMoves = (signals.sanMoves?.length ?? 0) > 0 || Boolean(signals.hasMoveList);
+    if ((topZero || bottomZero) && !(topZero && bottomZero && !hasMoves)) {
+      let winner: Color | undefined;
+      if (signals.orientation) {
+        if (topZero && !bottomZero) {
+          winner = signals.orientation;
+        } else if (bottomZero && !topZero) {
+          winner = signals.orientation === 'white' ? 'black' : 'white';
+        }
+      }
+      return { status: 'timeout', winner };
+    }
+
+    if (signals.hasPostGameButtons && !signals.hasInGameActions) {
+      return { status: 'aborted' };
+    }
+  }
+
+  return null;
 }
 
 const activeProfiles = new Set<string>();
@@ -117,6 +215,18 @@ export interface ChessComSnapshot {
   winner?: Color;
   /** Raw game-over modal text; mapped in Node by mapGameOver. */
   gameOverText?: string;
+  /** Whether move-list nodes are present in DOM. */
+  hasMoveList?: boolean;
+  /** Additional result banner or end-of-movelist strings (e.g. "1-0", "White won by resignation"). */
+  resultTexts?: string[];
+  /** True when visible in-game post-match Rematch / New Game buttons are rendered. */
+  hasPostGameButtons?: boolean;
+  /** True when visible active-game action buttons (Resign / Abort / Draw) are rendered. */
+  hasInGameActions?: boolean;
+  /** Top player's rendered clock text (e.g. "0:00" or "2:45"). */
+  topClockText?: string;
+  /** Bottom player's rendered clock text (e.g. "0:00.0" or "4:12"). */
+  bottomClockText?: string;
 }
 
 export interface ChessComPage {
@@ -949,10 +1059,98 @@ async function defaultPlaywrightLauncher(
             activeTurn = orientation === 'white' ? 'black' : 'white';
           }
         }
-        const gameOver = document.querySelector(sel.gameOver);
-        const gameOverText = gameOver ? (gameOver.textContent ?? '') : undefined;
-        return { bodyText, orientation, sanMoves, pieceClasses, activeTurn, gameOverText } as const;
-      }, { board: SELECTORS.board, flipped: SELECTORS.flipped, moveNodes: SELECTORS.moveNodes, moveNodesFallback: SELECTORS.moveNodesFallback, gameOver: SELECTORS.gameOver });
+        const gameOverEl = document.querySelector(sel.gameOver) as HTMLElement | null;
+        const gameOverRect = gameOverEl?.getBoundingClientRect();
+        const gameOverText =
+          gameOverEl && gameOverRect && gameOverRect.width > 0 && gameOverRect.height > 0
+            ? (gameOverEl.textContent ?? '')
+            : undefined;
+        const resultTexts: string[] = [];
+        for (const el of Array.from(document.querySelectorAll(sel.resultMarkers))) {
+          const rect = (el as HTMLElement).getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) continue;
+          const text = (el.textContent ?? '').trim();
+          if (text) resultTexts.push(text.slice(0, 160));
+        }
+        const moveListContainer = document.querySelector(
+          '.move-list-wrapper-component, wc-simple-move-list, .vertical-move-list',
+        );
+        if (moveListContainer) {
+          const tailText = (moveListContainer.textContent ?? '').trim().slice(-60);
+          if (/(?:1\s*-\s*0|0\s*-\s*1|½\s*-\s*½|1\/2\s*-\s*1\/2|won by|draw by|aborted)/i.test(tailText)) {
+            resultTexts.push(tailText);
+          }
+        }
+        const hasInGameActions = Array.from(document.querySelectorAll('button,[role=button]')).some(
+          (el) => {
+            const label = (el.textContent?.trim() || el.getAttribute('aria-label')?.trim() || '');
+            if (!/^(resign|abort|draw|offer draw)$/i.test(label)) return false;
+            const r = (el as HTMLElement).getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          },
+        );
+        const hasPostGameButtons = Array.from(document.querySelectorAll('button,[role=button]')).some(
+          (el) => {
+            if (
+              el.getAttribute('role') === 'tab' ||
+              Boolean(
+                el.closest(
+                  '[role="tab"], [role="tablist"], nav, header, .tabs-component, .nav-menu-area',
+                ),
+              )
+            ) {
+              return false;
+            }
+            const label = (el.textContent?.trim() || el.getAttribute('aria-label')?.trim() || '');
+            if (!/^(?:rematch|new\s+game|new\s+\d+\s*(?:min|\|\s*\d+))$/i.test(label)) return false;
+            const r = (el as HTMLElement).getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          },
+        );
+        const clockEls = Array.from(document.querySelectorAll(sel.clock))
+          .map((el) => ({
+            el: el as HTMLElement,
+            rect: (el as HTMLElement).getBoundingClientRect(),
+            text: (el.textContent ?? '').trim(),
+          }))
+          .filter((c) => c.rect.width > 0 && c.rect.height > 0 && /\d+:\d{2}/.test(c.text));
+        let topClockText: string | undefined;
+        let bottomClockText: string | undefined;
+        if (clockEls.length >= 2) {
+          clockEls.sort((a, b) => a.rect.top - b.rect.top);
+          topClockText = clockEls[0]!.text;
+          bottomClockText = clockEls[clockEls.length - 1]!.text;
+        } else if (clockEls.length === 1) {
+          const only = clockEls[0]!;
+          if (only.el.closest('.clock-top, .board-layout-top, [class*="top"]')) {
+            topClockText = only.text;
+          } else {
+            bottomClockText = only.text;
+          }
+        }
+        return {
+          bodyText,
+          orientation,
+          sanMoves,
+          hasMoveList: nodes.length > 0,
+          pieceClasses,
+          activeTurn,
+          gameOverText,
+          resultTexts,
+          hasPostGameButtons,
+          hasInGameActions,
+          topClockText,
+          bottomClockText,
+        } as const;
+      }, {
+        board: SELECTORS.board,
+        flipped: SELECTORS.flipped,
+        moveNodes: SELECTORS.moveNodes,
+        moveNodesFallback: SELECTORS.moveNodesFallback,
+        clock: SELECTORS.clock,
+        gameOver: SELECTORS.gameOver,
+        resultMarkers: SELECTORS.resultMarkers,
+      });
       const boardPlacement = buildBoardPlacementFromPieces(dom.pieceClasses);
       return {
         url,
@@ -961,10 +1159,16 @@ async function defaultPlaywrightLauncher(
         captchaFrameUrl,
         orientation: dom.orientation,
         sanMoves: dom.sanMoves,
+        hasMoveList: dom.hasMoveList,
         boardPlacement,
         activeTurn: dom.activeTurn,
         status: 'ongoing',
         gameOverText: dom.gameOverText,
+        resultTexts: dom.resultTexts,
+        hasPostGameButtons: dom.hasPostGameButtons,
+        hasInGameActions: dom.hasInGameActions,
+        topClockText: dom.topClockText,
+        bottomClockText: dom.bottomClockText,
       };
     },
     boardBox: async () => {
@@ -1056,36 +1260,126 @@ async function defaultPlaywrightLauncher(
       }
       return true;
     },
-    // LIVE-CHECK: chess.com live-game evidence (visible board plus live URL, move list, or in-game action button).
+    // LIVE-CHECK: chess.com live-game evidence (visible board plus live URL, move list, or in-game action button, with zero game-over signals).
     isGameLive: async () => {
-      const hasLiveUrl = LIVE_GAME_URL_RE.test(pwPage.url());
-      return pwPage.evaluate(
+      const currentUrl = pwPage.url();
+      const hasLiveUrl = LIVE_GAME_URL_RE.test(currentUrl);
+      const probe = await pwPage.evaluate(
         (sel) => {
           const board = document.querySelector(sel.board) as HTMLElement | null;
-          if (!board) return false;
+          if (!board) return { live: false as const };
           const boardRect = board.getBoundingClientRect();
-          if (boardRect.width <= 0 || boardRect.height <= 0) return false;
-          if (sel.hasLiveUrl) return true;
-          if (
-            document.querySelectorAll(sel.moveNodes).length > 0 ||
-            document.querySelectorAll(sel.moveNodesFallback).length > 0
-          ) {
-            return true;
-          }
-          return Array.from(document.querySelectorAll('button,[role=button]')).some((el) => {
+          if (boardRect.width <= 0 || boardRect.height <= 0) return { live: false as const };
+          const orientation: 'white' | 'black' = board.classList.contains(sel.flipped) ? 'black' : 'white';
+          const moveCount =
+            document.querySelectorAll(sel.moveNodes).length ||
+            document.querySelectorAll(sel.moveNodesFallback).length;
+          const hasInGameBtn = Array.from(document.querySelectorAll('button,[role=button]')).some((el) => {
             const label = (el.textContent?.trim() || el.getAttribute('aria-label')?.trim() || '');
             if (!/^(resign|abort|draw|offer draw)$/i.test(label)) return false;
             const r = (el as HTMLElement).getBoundingClientRect();
             return r.width > 0 && r.height > 0;
           });
+          if (!sel.hasLiveUrl && moveCount === 0 && !hasInGameBtn) {
+            return { live: false as const };
+          }
+          const gameOverEl = document.querySelector(sel.gameOver) as HTMLElement | null;
+          const gameOverRect = gameOverEl?.getBoundingClientRect();
+          const gameOverText =
+            gameOverEl && gameOverRect && gameOverRect.width > 0 && gameOverRect.height > 0
+              ? (gameOverEl.textContent ?? '')
+              : undefined;
+          const resultTexts: string[] = [];
+          for (const el of Array.from(document.querySelectorAll(sel.resultMarkers))) {
+            const rect = (el as HTMLElement).getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) continue;
+            const text = (el.textContent ?? '').trim();
+            if (text) resultTexts.push(text.slice(0, 160));
+          }
+          const moveListContainer = document.querySelector(
+            '.move-list-wrapper-component, wc-simple-move-list, .vertical-move-list',
+          );
+          if (moveListContainer) {
+            const tailText = (moveListContainer.textContent ?? '').trim().slice(-60);
+            if (/(?:1\s*-\s*0|0\s*-\s*1|½\s*-\s*½|1\/2\s*-\s*1\/2|won by|draw by|aborted)/i.test(tailText)) {
+              resultTexts.push(tailText);
+            }
+          }
+          const hasPostGameButtons = Array.from(document.querySelectorAll('button,[role=button]')).some(
+            (el) => {
+              if (
+                el.getAttribute('role') === 'tab' ||
+                Boolean(
+                  el.closest(
+                    '[role="tab"], [role="tablist"], nav, header, .tabs-component, .nav-menu-area',
+                  ),
+                )
+              ) {
+                return false;
+              }
+              const label = (el.textContent?.trim() || el.getAttribute('aria-label')?.trim() || '');
+              if (!/^(?:rematch|new\s+game|new\s+\d+\s*(?:min|\|\s*\d+))$/i.test(label)) return false;
+              const r = (el as HTMLElement).getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            },
+          );
+          const clockEls = Array.from(document.querySelectorAll(sel.clock))
+            .map((el) => ({
+              el: el as HTMLElement,
+              rect: (el as HTMLElement).getBoundingClientRect(),
+              text: (el.textContent ?? '').trim(),
+            }))
+            .filter((c) => c.rect.width > 0 && c.rect.height > 0 && /\d+:\d{2}/.test(c.text));
+          let topClockText: string | undefined;
+          let bottomClockText: string | undefined;
+          if (clockEls.length >= 2) {
+            clockEls.sort((a, b) => a.rect.top - b.rect.top);
+            topClockText = clockEls[0]!.text;
+            bottomClockText = clockEls[clockEls.length - 1]!.text;
+          } else if (clockEls.length === 1) {
+            const only = clockEls[0]!;
+            if (only.el.closest('.clock-top, .board-layout-top, [class*="top"]')) {
+              topClockText = only.text;
+            } else {
+              bottomClockText = only.text;
+            }
+          }
+          return {
+            live: true as const,
+            orientation,
+            hasMoveList: moveCount > 0,
+            gameOverText,
+            resultTexts,
+            hasPostGameButtons,
+            hasInGameActions: hasInGameBtn,
+            topClockText,
+            bottomClockText,
+          };
         },
         {
           board: SELECTORS.board,
+          flipped: SELECTORS.flipped,
           moveNodes: SELECTORS.moveNodes,
           moveNodesFallback: SELECTORS.moveNodesFallback,
+          clock: SELECTORS.clock,
+          gameOver: SELECTORS.gameOver,
+          resultMarkers: SELECTORS.resultMarkers,
           hasLiveUrl,
         },
       );
+      if (!probe.live) return false;
+      const detectedOver = detectChessComGameOver({
+        url: currentUrl,
+        orientation: probe.orientation,
+        hasMoveList: probe.hasMoveList,
+        gameOverText: probe.gameOverText,
+        resultTexts: probe.resultTexts,
+        hasPostGameButtons: probe.hasPostGameButtons,
+        hasInGameActions: probe.hasInGameActions,
+        topClockText: probe.topClockText,
+        bottomClockText: probe.bottomClockText,
+      });
+      return detectedOver === null;
     },
     dumpDiagnostics: async (dir: string) => {
       await pwPage.screenshot({ path: resolve(dir, 'screenshot.png') });
@@ -1189,7 +1483,22 @@ export class ChessComAdapter implements BoardAdapter {
   private async readVerifiedState(page: ChessComPage, checkLive = true): Promise<GameState> {
     const snap = await page.readSnapshot();
     this.lastUrl = snap.url;
-    const over = snap.status === 'ongoing' && snap.gameOverText ? mapGameOver(snap.gameOverText) : snap;
+    const detectedOver =
+      snap.status === 'ongoing'
+        ? detectChessComGameOver({
+            url: snap.url,
+            orientation: snap.orientation,
+            sanMoves: snap.sanMoves,
+            hasMoveList: snap.hasMoveList,
+            gameOverText: snap.gameOverText,
+            resultTexts: snap.resultTexts,
+            hasPostGameButtons: snap.hasPostGameButtons,
+            hasInGameActions: snap.hasInGameActions,
+            topClockText: snap.topClockText,
+            bottomClockText: snap.bottomClockText,
+          })
+        : null;
+    const over = detectedOver ?? snap;
     const sanKey = snap.sanMoves.join(' ');
     if (snap.sanMoves.length > 0 && sanKey !== this.lastSanKey) {
       this.lastSanKey = sanKey;
@@ -1230,11 +1539,13 @@ export class ChessComAdapter implements BoardAdapter {
     requireFreshOngoing = false,
     initialGuestClicked = false,
     onPhase?: (phase: AdapterPhase) => void,
+    excludeGameId?: string,
   ): Promise<GameState> {
     const deadline = Date.now() + this.startTimeoutMs;
     onPhase?.('matchmaking');
     console.log('[chess] matchmaking...');
     let guestClicked = initialGuestClicked || requireFreshOngoing;
+    const shouldExcludeId = Boolean(excludeGameId && excludeGameId !== 'chesscom-session');
     while (true) {
       if (signal?.aborted) {
         throw abortError(signal);
@@ -1244,7 +1555,12 @@ export class ChessComAdapter implements BoardAdapter {
           guestClicked = await page.clickPlayAsGuest();
         }
         const next = await this.readVerifiedState(page, false);
-        const ready = !requireFreshOngoing || (next.status === 'ongoing' && next.moves.length === 0);
+        const isFreshId = shouldExcludeId && next.gameId !== excludeGameId;
+        const isOpeningState =
+          next.moves.length === 0 || (next.moves.length === 1 && next.myColor === 'black');
+        const ready =
+          !requireFreshOngoing ||
+          (next.status === 'ongoing' && (isFreshId || (!shouldExcludeId && isOpeningState)));
         if (ready && (await page.isGameLive!())) {
           return next;
         }
@@ -1505,6 +1821,7 @@ export class ChessComAdapter implements BoardAdapter {
     }
     if (!this.ctx) return null;
     const { page } = this.ctx;
+    const prevGameId = this.state?.gameId;
     // One attempt each; never loop-click.
     const clicked = (await page.clickRematch()) || ((await page.clickNewGame?.()) ?? false);
     if (!clicked) return null;
@@ -1512,14 +1829,102 @@ export class ChessComAdapter implements BoardAdapter {
       return await this.waitForGameLive(page, signal, true, true, onPhase);
     }
     onPhase?.('matchmaking');
+    const hasPrevId = Boolean(prevGameId && prevGameId !== 'chesscom-session');
     for (let attempt = 0; attempt < this.confirmAttempts; attempt++) {
       try {
         const next = await this.readVerifiedState(page);
-        if (next.status === 'ongoing' && next.moves.length === 0) return next;
+        const isFreshId = hasPrevId && next.gameId !== prevGameId;
+        const isOpeningState =
+          next.moves.length === 0 || (next.moves.length === 1 && next.myColor === 'black');
+        if (next.status === 'ongoing' && (isFreshId || isOpeningState)) {
+          return next;
+        }
       } catch (err) {
         if (isTransientParseError(err)) {
           console.warn(
             `[chess] transient parse error during rematch: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        } else if (!isTransientNavigationError(err)) {
+          throw err;
+        }
+      }
+      await sleep(this.pollIntervalMs, signal);
+    }
+    return null;
+  }
+
+  async startNewGame(
+    timeControl: TimeControl,
+    signal?: AbortSignal,
+    onPhase?: (phase: AdapterPhase) => void,
+  ): Promise<GameState | null> {
+    if (signal?.aborted) {
+      throw abortError(signal);
+    }
+    if (!this.ctx) return null;
+    const { page } = this.ctx;
+    const prevGameId = this.state?.gameId;
+    this.state = null;
+    this.lastSanKey = '';
+
+    if (this.manualStart) {
+      onPhase?.('matchmaking');
+      await this.waitForManualReady(signal);
+      const state = await this.readVerifiedState(page, false);
+      if (page.isGameLive && !(await page.isGameLive())) {
+        throw new ChessComGameStartTimeoutError(
+          0,
+          page.url(),
+          '; game not live yet after manual start signal',
+        );
+      }
+      return state;
+    }
+
+    await page.goto(`${this.baseUrl}/play/online`);
+    if (page.clickPlayAsGuest) {
+      try {
+        await page.clickPlayAsGuest();
+      } catch (err) {
+        if (!isTransientNavigationError(err)) {
+          throw err;
+        }
+      }
+    }
+    if (page.selectTimeControl) {
+      const selected = await page.selectTimeControl(timeControl);
+      if (!selected) {
+        const clicked = (await page.clickNewGame?.()) ?? false;
+        if (!clicked) {
+          const diag = await this.tryDumpDiagnostics(page);
+          throw new ChessComUnsupportedError(
+            `Chess.com time control "${timeControl}" selector not found (SELECTORS.timeControl) at ${page.url()}${diag}`,
+          );
+        }
+      }
+    } else {
+      const clicked = (await page.clickNewGame?.()) ?? false;
+      if (!clicked) return null;
+    }
+
+    if (page.isGameLive) {
+      return await this.waitForGameLive(page, signal, true, true, onPhase, prevGameId);
+    }
+    onPhase?.('matchmaking');
+    const shouldExcludeId = Boolean(prevGameId && prevGameId !== 'chesscom-session');
+    for (let attempt = 0; attempt < this.confirmAttempts; attempt++) {
+      try {
+        const next = await this.readVerifiedState(page, false);
+        const isFreshId = shouldExcludeId && next.gameId !== prevGameId;
+        const isOpeningState =
+          next.moves.length === 0 || (next.moves.length === 1 && next.myColor === 'black');
+        if (next.status === 'ongoing' && (isFreshId || (!shouldExcludeId && isOpeningState))) {
+          return next;
+        }
+      } catch (err) {
+        if (isTransientParseError(err)) {
+          console.warn(
+            `[chess] transient parse error during startNewGame: ${err instanceof Error ? err.message : String(err)}`,
           );
         } else if (!isTransientNavigationError(err)) {
           throw err;

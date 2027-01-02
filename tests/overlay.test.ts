@@ -11,6 +11,7 @@ import {
   OVERLAY_SSE_HIGH_WATER_MARK,
   OverlayHub,
   createOverlayHandler,
+  formatSanForSpeech,
   startOverlayServer,
 } from '../src/overlay.ts';
 
@@ -78,6 +79,14 @@ describe('overlay static safety & asset checks', () => {
       expect(jsRes.headers.get('content-type')).toContain('application/javascript');
       const js = await jsRes.text();
       expect(js).toContain("params.get('board') === '0'");
+      expect(js).toContain("params.get('tts')");
+      expect(js).toContain('formatSanForSpeech');
+      expect(js).toContain('speechSynthesis');
+      expect(js).toContain('SpeechSynthesisUtterance');
+      expect(js).toContain('speechEpoch');
+      expect(js).toContain('isEmptyRetry');
+      expect(js).toContain('new_game_voting');
+      expect(js).toContain('opponent_move');
       expect(js).toContain('parseFenGrid');
       expect(js).toContain('renderBoard');
       expect(js).toContain('Type a move (e.g. e4, Nf3)');
@@ -392,5 +401,104 @@ describe('overlay SSE lifecycle stream, bounds, and secret isolation', () => {
       });
     }
     expect(hub.clientCount).toBe(0);
+  });
+
+  test('formatSanForSpeech speaks chess notation cleanly including castling, captures, promotions, disambiguation, checks, and UCI fallback', () => {
+    expect(formatSanForSpeech('e4')).toBe('e4');
+    expect(formatSanForSpeech('Nf3')).toBe('Knight f3');
+    expect(formatSanForSpeech('Qxd4+')).toBe('Queen takes d4, check');
+    expect(formatSanForSpeech('exd5')).toBe('e takes d5');
+    expect(formatSanForSpeech('Nbd7')).toBe('Knight b d7');
+    expect(formatSanForSpeech('R1e2')).toBe('Rook 1 e2');
+    expect(formatSanForSpeech('O-O')).toBe('Castle kingside');
+    expect(formatSanForSpeech('O-O+')).toBe('Castle kingside, check');
+    expect(formatSanForSpeech('O-O-O#')).toBe('Castle queenside, checkmate');
+    expect(formatSanForSpeech('e8=Q#')).toBe('e8 promotes to Queen, checkmate');
+    expect(formatSanForSpeech('exd8=N+')).toBe('e takes d8 promotes to Knight, check');
+    expect(formatSanForSpeech('', 'g1f3')).toBe('g1 to f3');
+    expect(formatSanForSpeech('', 'e7e8q')).toBe('e7 to e8 promotes to Queen');
+  });
+
+  test('OverlayHub propagates ttsEnabled, opponent_move, and new_game_voting events over SSE', async () => {
+    let clock = 1_700_000_000_000;
+    const hub = new OverlayHub({
+      matchTitle: 'TTS & New Game',
+      timeControl: 'blitz',
+      boardAdapter: 'chesscom',
+      ttsEnabled: false,
+      keepaliveMs: 60_000,
+      now: () => clock,
+    });
+    expect(hub.getSnapshot().ttsEnabled).toBe(false);
+    hub.resetForAdapterSwitch('lichess', 'blitz');
+    expect(hub.getSnapshot().ttsEnabled).toBe(false);
+
+    const server = startOverlayServer({ host: '127.0.0.1', port: 0, hub });
+    const ac = new AbortController();
+    const received: SseEvent[] = [];
+
+    try {
+      const res = await fetch(`${server.url}/overlay/events`, { signal: ac.signal });
+      const readerTask = readSseStream(
+        res.body!,
+        (ev) => {
+          received.push(ev);
+          return received.length >= 6;
+        },
+        ac.signal,
+      );
+      await Bun.sleep(20);
+
+      const afterOpp = makeState({
+        fen: AFTER_E4_FEN,
+        turn: 'black',
+        myColor: 'black',
+        lastMoveUci: 'e2e4',
+        moves: ['e2e4'],
+      });
+      hub.applyEvent({ type: 'opponent_move', move: { uci: 'e2e4', san: 'e4' }, state: afterOpp });
+      hub.applyEvent({
+        type: 'new_game_vote_window_start',
+        durationSeconds: 10,
+        currentTimeControl: 'blitz',
+      });
+      hub.applyEvent({
+        type: 'new_game_vote_popup',
+        username: 'alice',
+        platform: 'youtube',
+        timeControl: 'rapid',
+      });
+      hub.applyEvent({
+        type: 'new_game_tally',
+        entries: [{ timeControl: 'rapid', count: 1 }],
+        validVotes: 1,
+      });
+      hub.applyEvent({
+        type: 'new_game_selected',
+        timeControl: 'rapid',
+        votes: 1,
+        fallback: false,
+      });
+
+      await readerTask;
+
+      expect(received.map((e) => e.event)).toEqual([
+        'snapshot',
+        'opponent_move',
+        'new_game_vote_window_start',
+        'new_game_vote_popup',
+        'new_game_tally',
+        'new_game_selected',
+      ]);
+
+      const snap = hub.getSnapshot();
+      expect(snap.lastOpponentMove).toEqual({ uci: 'e2e4', san: 'e4' });
+      expect(snap.timeControl).toBe('rapid');
+      expect(snap.newGameTally).toEqual([{ timeControl: 'rapid', count: 1 }]);
+      expect(snap.rematchStatus).toBe('Starting rapid game...');
+    } finally {
+      ac.abort();
+      await server.stop();
+    }
   });
 });

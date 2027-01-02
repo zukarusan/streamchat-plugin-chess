@@ -272,6 +272,7 @@ export class LichessBotAdapter implements BoardAdapter {
   private async waitForGameStart(
     signal?: AbortSignal,
     declineTarget?: { opponent: string; getChallengeId: () => string | undefined },
+    excludeGameId?: string,
   ): Promise<string | null> {
     const res = await this.fetchFn(`${this.apiUrl}/api/stream/event`, {
       headers: this.headers({ Accept: 'application/x-ndjson' }),
@@ -289,7 +290,7 @@ export class LichessBotAdapter implements BoardAdapter {
         if (obj.type === 'gameStart') {
           const game = obj.game as { gameId?: string; id?: string } | undefined;
           const id = game?.gameId || game?.id;
-          if (id) {
+          if (id && id !== excludeGameId) {
             foundGameId = id;
             return true;
           }
@@ -480,10 +481,11 @@ export class LichessBotAdapter implements BoardAdapter {
     action: () => Promise<void>,
     signal?: AbortSignal,
     declineTarget?: { opponent: string; getChallengeId: () => string | undefined },
+    excludeGameId?: string,
   ): Promise<string | null> {
     const { controller, cleanup } = linkAbort(signal);
     this.eventAbort = controller;
-    const startPromise = this.waitForGameStart(controller.signal, declineTarget);
+    const startPromise = this.waitForGameStart(controller.signal, declineTarget, excludeGameId);
     startPromise.catch(() => {});
     try {
       await action();
@@ -634,6 +636,7 @@ export class LichessBotAdapter implements BoardAdapter {
     await this.ensureBotId(signal);
     onPhase?.('matchmaking');
 
+    const prevGameId = this.gameId || undefined;
     let challengeId: string | undefined;
     const { controller, cleanup } = linkAbort(signal);
     const timer = setTimeout(
@@ -647,6 +650,7 @@ export class LichessBotAdapter implements BoardAdapter {
         },
         controller.signal,
         { opponent: this.lastOpponent, getChallengeId: () => challengeId },
+        prevGameId,
       );
       if (!gameId) {
         return null;
@@ -661,6 +665,69 @@ export class LichessBotAdapter implements BoardAdapter {
       clearTimeout(timer);
       cleanup();
     }
+  }
+
+  async startNewGame(
+    timeControl: TimeControl,
+    signal?: AbortSignal,
+    onPhase?: (phase: AdapterPhase) => void,
+  ): Promise<GameState | null> {
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+    }
+    const prevGameId = this.gameId || undefined;
+    this.eventAbort?.abort();
+    this.eventAbort = null;
+    this.gameAbort?.abort();
+    await this.gameStreamTask?.catch(() => {});
+    this.gameStreamTask = null;
+    this.gameAbort = null;
+    this.state = null;
+    this.gameId = '';
+    this.streamError = null;
+    this.version = 0;
+    this.lastTimeControl = timeControl;
+
+    await this.ensureBotId(signal);
+    onPhase?.('matchmaking');
+
+    const targetOpponent = this.configuredOpponent || this.lastOpponent;
+    if (targetOpponent) {
+      let challengeId: string | undefined;
+      const { controller, cleanup } = linkAbort(signal);
+      const timer = setTimeout(
+        () => controller.abort(new LichessGameStartTimeoutError(this.rematchTimeoutMs, 'new_game')),
+        this.rematchTimeoutMs,
+      );
+      try {
+        const gameId = await this.awaitGameStartAround(
+          async () => {
+            challengeId = await this.challenge(targetOpponent, timeControl, controller.signal);
+          },
+          controller.signal,
+          { opponent: targetOpponent, getChallengeId: () => challengeId },
+          prevGameId,
+        );
+        if (!gameId) {
+          return null;
+        }
+        return this.startGameStream(gameId, signal);
+      } catch (err) {
+        if (err instanceof LichessGameStartTimeoutError) {
+          return null;
+        }
+        throw err;
+      } finally {
+        clearTimeout(timer);
+        cleanup();
+      }
+    }
+
+    const gameId = await this.awaitGameStartAround(async () => {}, signal, undefined, prevGameId);
+    if (!gameId) {
+      return null;
+    }
+    return this.startGameStream(gameId, signal);
   }
 
   previewUrl(): string {

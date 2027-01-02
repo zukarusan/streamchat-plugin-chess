@@ -48,9 +48,25 @@ function logEngineEvent(ev: EngineEvent): void {
         `[chess] played ${ev.move.san} (${ev.move.uci}) with ${ev.move.count} vote(s)`,
       );
       break;
+    case 'opponent_move':
+      console.log(`[chess] opponent played ${ev.move.san} (${ev.move.uci})`);
+      break;
     case 'game_over':
       console.log(
         `[chess] game over status=${ev.state.status}${ev.state.winner ? ` winner=${ev.state.winner}` : ''}`,
+      );
+      break;
+    case 'new_game_vote_window_start':
+      console.log(
+        `[chess] new-game vote open for ${ev.durationSeconds}s (current=${ev.currentTimeControl})`,
+      );
+      break;
+    case 'new_game_vote_popup':
+    case 'new_game_tally':
+      break;
+    case 'new_game_selected':
+      console.log(
+        `[chess] next game time control: ${ev.timeControl}${ev.fallback ? ' (fallback)' : ` (${ev.votes} vote(s))`}`,
       );
       break;
   }
@@ -79,6 +95,7 @@ async function main(): Promise<void> {
       timeControl: config.timeControl,
       boardAdapter: config.boardAdapter,
       votePrefix: config.votePrefix,
+      ttsEnabled: config.overlayTtsEnabled,
     });
     overlayServer = startOverlayServer({
       host: config.overlayHost,
