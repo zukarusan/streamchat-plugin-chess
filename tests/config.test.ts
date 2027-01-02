@@ -18,6 +18,9 @@ describe('loadConfig', () => {
     expect(cfg.chesscomBrowserChannel).toBe('');
     expect(cfg.chesscomAutoInstallBrowser).toBe(false);
     expect(cfg.chesscomManualStart).toBe(false);
+    expect(cfg.overlayHost).toBe('127.0.0.1');
+    expect(cfg.overlayPort).toBeNull();
+    expect(cfg.overlayMatchTitle).toBe('Community Chess');
   });
 
   test('parses chesscom browser configuration and rejects mutually exclusive options', () => {
@@ -57,5 +60,33 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ GATEWAY_HTTP_URL: 'ftp://bad' })).toThrow();
     expect(() => loadConfig({ MATCH_TIME_CONTROL: 'classical' })).toThrow();
     expect(() => loadConfig({ BOARD_ADAPTER: 'playwright' })).toThrow();
+  });
+
+  test('parses overlay host, port, and title, and rejects non-loopback or port collisions', () => {
+    const cfg = loadConfig({
+      PLUGIN_OVERLAY_HOST: ' localhost ',
+      PLUGIN_OVERLAY_PORT: '18082',
+      OVERLAY_MATCH_TITLE: '  Friday Night Chess  ',
+    });
+    expect(cfg.overlayHost).toBe('localhost');
+    expect(cfg.overlayPort).toBe(18082);
+    expect(cfg.overlayMatchTitle).toBe('Friday Night Chess');
+
+    const longTitle = loadConfig({ OVERLAY_MATCH_TITLE: 'A'.repeat(150) });
+    expect(longTitle.overlayMatchTitle.length).toBeLessThanOrEqual(80);
+
+    const blankTitle = loadConfig({ OVERLAY_MATCH_TITLE: '   ' });
+    expect(blankTitle.overlayMatchTitle).toBe('Community Chess');
+
+    expect(() => loadConfig({ PLUGIN_OVERLAY_HOST: '0.0.0.0' })).toThrow();
+    expect(() => loadConfig({ PLUGIN_OVERLAY_PORT: '0' })).toThrow();
+    expect(() => loadConfig({ PLUGIN_OVERLAY_PORT: '70000' })).toThrow();
+    expect(() => loadConfig({ PLUGIN_OVERLAY_PORT: 'abc' })).toThrow();
+    expect(() =>
+      loadConfig({
+        PLUGIN_CONTROL_PORT: '18082',
+        PLUGIN_OVERLAY_PORT: '18082',
+      }),
+    ).toThrow(/conflicts with PLUGIN_CONTROL_PORT/);
   });
 });

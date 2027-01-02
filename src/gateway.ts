@@ -45,6 +45,10 @@ export interface GatewayClientOptions {
   pollMaxAttempts?: number;
 }
 
+export interface RecordWindowOptions {
+  onChatMessage?: (msg: ChatMessage) => void;
+}
+
 function parseSseBlock(block: string): SseEvent | null {
   let event = 'message';
   const dataLines: string[] = [];
@@ -203,6 +207,72 @@ export class GatewayClient {
     return (await res.json()) as Recording;
   }
 
+  private buildChatStreamUrl(filter: GatewayFilter): string {
+    const params = new URLSearchParams();
+    params.set('event', 'chat');
+    if (filter.platforms && filter.platforms.length > 0) {
+      params.set('platform', filter.platforms.join(','));
+    }
+    if (filter.channels && filter.channels.length > 0) {
+      params.set('channel', filter.channels.join(','));
+    }
+    return `${this.baseUrl}/v1/chats/stream?${params.toString()}`;
+  }
+
+  private startChatPreview(
+    filter: GatewayFilter,
+    onChatMessage: (msg: ChatMessage) => void,
+    signal: AbortSignal,
+  ): void {
+    const url = this.buildChatStreamUrl(filter);
+    void (async () => {
+      try {
+        const res = await this.fetchFn(url, {
+          method: 'GET',
+          headers: this.authHeaders({ Accept: 'text/event-stream' }),
+          signal,
+        });
+        if (!res.ok || !res.body) {
+          await res.body?.cancel().catch(() => {});
+          return;
+        }
+        await readSseStream(
+          res.body,
+          (ev) => {
+            if (signal.aborted) return true;
+            if (ev.event !== 'chat' && ev.event !== 'message') return false;
+            let msg: ChatMessage;
+            try {
+              msg = JSON.parse(ev.data) as ChatMessage;
+            } catch {
+              return false;
+            }
+            if (
+              !msg ||
+              typeof msg !== 'object' ||
+              msg.event === 'recording' ||
+              typeof msg.text !== 'string' ||
+              typeof msg.username !== 'string' ||
+              typeof msg.platform !== 'string'
+            ) {
+              return false;
+            }
+            if (signal.aborted) return true;
+            try {
+              onChatMessage(msg);
+            } catch {
+              // Ignore preview consumer errors so authoritative recording never fails.
+            }
+            return false;
+          },
+          signal,
+        );
+      } catch {
+        // Best-effort live preview; ignore connection/stream errors.
+      }
+    })();
+  }
+
   /**
    * Opens the recording SSE stream before starting the window so fast completions
    * are never missed, then falls back to GET /v1/recordings/{id} if SSE drops,
@@ -214,10 +284,15 @@ export class GatewayClient {
     durationSeconds: number,
     filter: GatewayFilter,
     signal?: AbortSignal,
+    opts?: RecordWindowOptions,
   ): Promise<ChatMessage[]> {
     const sseAbort = new AbortController();
-    const abortSse = () => sseAbort.abort(signal?.reason);
-    signal?.addEventListener('abort', abortSse, { once: true });
+    const previewAbort = new AbortController();
+    const abortAll = () => {
+      sseAbort.abort(signal?.reason);
+      previewAbort.abort(signal?.reason);
+    };
+    signal?.addEventListener('abort', abortAll, { once: true });
 
     const buffered = new Map<string, ChatMessage[] | null>();
     let targetId: string | null = null;
@@ -228,7 +303,7 @@ export class GatewayClient {
       try {
         const res = await this.fetchFn(`${this.baseUrl}/v1/chats/stream?event=recording`, {
           method: 'GET',
-          headers: { Accept: 'text/event-stream' },
+          headers: this.authHeaders({ Accept: 'text/event-stream' }),
           signal: sseAbort.signal,
         });
         if (res.ok && res.body) {
@@ -296,6 +371,10 @@ export class GatewayClient {
       }
       targetId = rec.id;
 
+      if (opts?.onChatMessage && !buffered.has(rec.id)) {
+        this.startChatPreview(filter, opts.onChatMessage, previewAbort.signal);
+      }
+
       if (!sseRes?.body) {
         await this.sleepFn(durationSeconds * 1000, signal);
       } else if (buffered.has(rec.id)) {
@@ -338,8 +417,9 @@ export class GatewayClient {
       }
       throw new Error(`Recording ${rec.id} did not complete in time`);
     } finally {
-      signal?.removeEventListener('abort', abortSse);
+      signal?.removeEventListener('abort', abortAll);
       sseAbort.abort();
+      previewAbort.abort();
     }
   }
 }

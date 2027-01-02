@@ -1,6 +1,13 @@
 import { Chess } from 'chess.js';
 import type { FetchFn } from '../gateway.ts';
-import type { BoardAdapter, Color, GameState, GameStatus, TimeControl } from './types.ts';
+import type {
+  AdapterPhase,
+  BoardAdapter,
+  Color,
+  GameState,
+  GameStatus,
+  TimeControl,
+} from './types.ts';
 
 export class LichessNotYourTurnError extends Error {
   constructor(uci: string, gameId: string) {
@@ -490,10 +497,15 @@ export class LichessBotAdapter implements BoardAdapter {
     }
   }
 
-  async startMatch(timeControl: TimeControl, signal?: AbortSignal): Promise<GameState> {
+  async startMatch(
+    timeControl: TimeControl,
+    signal?: AbortSignal,
+    onPhase?: (phase: AdapterPhase) => void,
+  ): Promise<GameState> {
     this.lastTimeControl = timeControl;
     await this.ensureBotId(signal);
 
+    onPhase?.('matchmaking');
     // Subscribe to event stream before issuing challenge so gameStart is never missed.
     const gameId = await this.awaitGameStartAround(async () => {
       if (this.configuredOpponent) {
@@ -504,6 +516,10 @@ export class LichessBotAdapter implements BoardAdapter {
       throw new Error('Lichess event stream ended before gameStart');
     }
     return this.startGameStream(gameId, signal);
+  }
+
+  async isLive(): Promise<boolean> {
+    return this.state?.status === 'ongoing';
   }
 
   async getState(): Promise<GameState> {
@@ -608,11 +624,15 @@ export class LichessBotAdapter implements BoardAdapter {
     return this.state;
   }
 
-  async rematch(signal?: AbortSignal): Promise<GameState | null> {
+  async rematch(
+    signal?: AbortSignal,
+    onPhase?: (phase: AdapterPhase) => void,
+  ): Promise<GameState | null> {
     if (!this.rematchEnabled || !this.lastOpponent) {
       return null;
     }
     await this.ensureBotId(signal);
+    onPhase?.('matchmaking');
 
     let challengeId: string | undefined;
     const { controller, cleanup } = linkAbort(signal);

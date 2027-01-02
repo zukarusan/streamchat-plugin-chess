@@ -73,6 +73,18 @@ See [`.env.example`](.env.example). Never commit secrets (`LICHESS_TOKEN`) or br
 | `PLUGIN_CONTROL_HOST` | `127.0.0.1` | Loopback bind host (`127.0.0.1`, `localhost`, or `::1` only) |
 | `PLUGIN_CONTROL_PORT` | _(disabled)_ | Opt-in HTTP control port (`CONTROL_PORT` fallback) |
 | `PLUGIN_CONTROL_TOKEN` | _(empty)_ | Optional Bearer token for `/config` endpoints |
+| `PLUGIN_OVERLAY_HOST` | `127.0.0.1` | Loopback bind host for read-only OBS overlay (`127.0.0.1`, `localhost`, or `::1` only) |
+| `PLUGIN_OVERLAY_PORT` | _(disabled)_ | Opt-in read-only OBS overlay HTTP port (e.g. `18082`; must differ from `PLUGIN_CONTROL_PORT`) |
+| `OVERLAY_MATCH_TITLE` | `Community Chess` | Display title in the overlay top banner (trimmed, max 80 chars) |
+
+## OBS Single-Source Overlay
+
+Set `PLUGIN_OVERLAY_PORT=18082` (and optionally `OVERLAY_MATCH_TITLE`) to serve a read-only, loopback-bound OBS Browser Source overlay:
+
+- Add **one** OBS Browser Source pointing to `http://127.0.0.1:18082/overlay` (e.g. `1080×700`, transparent background).
+- Displays the full match lifecycle banner (`idle`, `starting`, `matchmaking`, `waiting_turn`, `voting`, `submitting`, `game_over`, `rematch`), time control, voting countdown bar, live rendered 8×8 FEN chessboard (oriented to the plugin's color with last-move highlighting), live viewer vote pop-ups, running move tally, empty-window retry notice, and game-over/rematch announcements.
+- Append `?board=0` (`http://127.0.0.1:18082/overlay?board=0`) if you already capture the board separately and only want the transparent top banner + side vote pop-ups/tally.
+- Runs as a separate read-only loopback server (`GET`/`HEAD` only, strict `Host`/`Origin`/`Sec-Fetch-Site` guards, strict CSP without `'unsafe-inline'`, safe `textContent`-only DOM updates, zero secrets exposed, and zero Playwright DOM injection into Chess.com).
 
 ## Runtime Control Server
 

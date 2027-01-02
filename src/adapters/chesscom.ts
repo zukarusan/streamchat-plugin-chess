@@ -2,7 +2,14 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { Chess } from 'chess.js';
 import type { BrowserContext } from 'playwright';
-import type { BoardAdapter, Color, GameState, GameStatus, TimeControl } from './types.ts';
+import type {
+  AdapterPhase,
+  BoardAdapter,
+  Color,
+  GameState,
+  GameStatus,
+  TimeControl,
+} from './types.ts';
 
 export const CHESSCOM_TOS_ERROR =
   'Chess.com Playwright adapter requires explicit acknowledgment: automating moves on Chess.com violates Chess.com Terms of Service and Fair Play policy and risks permanent account bans. Set CHESSCOM_ACK_TOS_RISK=true only if you accept this risk, or use BOARD_ADAPTER=lichess.';
@@ -828,8 +835,10 @@ export class ChessComAdapter implements BoardAdapter {
     signal?: AbortSignal,
     requireFreshOngoing = false,
     initialGuestClicked = false,
+    onPhase?: (phase: AdapterPhase) => void,
   ): Promise<GameState> {
     const deadline = Date.now() + this.startTimeoutMs;
+    onPhase?.('matchmaking');
     console.log('[chess] matchmaking...');
     let guestClicked = initialGuestClicked || requireFreshOngoing;
     while (true) {
@@ -861,7 +870,11 @@ export class ChessComAdapter implements BoardAdapter {
     }
   }
 
-  async startMatch(_timeControl: TimeControl, signal?: AbortSignal): Promise<GameState> {
+  async startMatch(
+    _timeControl: TimeControl,
+    signal?: AbortSignal,
+    onPhase?: (phase: AdapterPhase) => void,
+  ): Promise<GameState> {
     if (signal?.aborted) {
       throw signal.reason ?? new DOMException('Aborted', 'AbortError');
     }
@@ -885,6 +898,7 @@ export class ChessComAdapter implements BoardAdapter {
     try {
       await page.goto(`${this.baseUrl}/play/online`);
       if (this.manualStart) {
+        onPhase?.('matchmaking');
         await this.waitForManualReady(signal);
         const state = await this.readVerifiedState(page, false);
         if (page.isGameLive && !(await page.isGameLive())) {
@@ -914,11 +928,24 @@ export class ChessComAdapter implements BoardAdapter {
         );
       }
       if (page.isGameLive) {
-        return await this.waitForGameLive(page, signal, false, guestClicked);
+        return await this.waitForGameLive(page, signal, false, guestClicked, onPhase);
       }
       return first;
     } catch (err) {
       await this.close();
+      throw err;
+    }
+  }
+
+  async isLive(): Promise<boolean> {
+    if (!this.ctx) return false;
+    if (!this.ctx.page.isGameLive) {
+      return this.state?.status === 'ongoing';
+    }
+    try {
+      return await this.ctx.page.isGameLive();
+    } catch (err) {
+      if (isTransientNavigationError(err)) return false;
       throw err;
     }
   }
@@ -939,11 +966,22 @@ export class ChessComAdapter implements BoardAdapter {
     }
     const prevCount = this.state.moves.length;
     const prevStatus = this.state.status;
+    const prevTurn = this.state.turn;
 
     while (!signal?.aborted) {
-      const next = await this.readVerifiedState(this.ctx.page);
-      if (next.moves.length !== prevCount || next.status !== prevStatus) {
-        return next;
+      try {
+        const next = await this.readVerifiedState(this.ctx.page);
+        if (
+          next.moves.length !== prevCount ||
+          next.status !== prevStatus ||
+          next.turn !== prevTurn
+        ) {
+          return next;
+        }
+      } catch (err) {
+        if (!isTransientNavigationError(err)) {
+          throw err;
+        }
       }
       await sleep(this.pollIntervalMs, signal);
     }
@@ -1018,7 +1056,10 @@ export class ChessComAdapter implements BoardAdapter {
     throw new ChessComMoveNotAppliedError(uci);
   }
 
-  async rematch(signal?: AbortSignal): Promise<GameState | null> {
+  async rematch(
+    signal?: AbortSignal,
+    onPhase?: (phase: AdapterPhase) => void,
+  ): Promise<GameState | null> {
     if (signal?.aborted) {
       throw signal.reason ?? new DOMException('Aborted', 'AbortError');
     }
@@ -1028,8 +1069,9 @@ export class ChessComAdapter implements BoardAdapter {
     const clicked = (await page.clickRematch()) || ((await page.clickNewGame?.()) ?? false);
     if (!clicked) return null;
     if (page.isGameLive) {
-      return await this.waitForGameLive(page, signal, true);
+      return await this.waitForGameLive(page, signal, true, true, onPhase);
     }
+    onPhase?.('matchmaking');
     for (let attempt = 0; attempt < this.confirmAttempts; attempt++) {
       const next = await this.readVerifiedState(page);
       if (next.status === 'ongoing' && next.moves.length === 0) return next;

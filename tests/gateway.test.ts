@@ -268,4 +268,118 @@ describe('GatewayClient', () => {
     expect(new Headers(captured[0]?.headers).has('Authorization')).toBe(false);
     expect(new Headers(captured[1]?.headers).has('Authorization')).toBe(false);
   });
+
+  test('streams live chat preview callbacks during open window and aborts cleanly on close', async () => {
+    const liveMsg: ChatMessage = {
+      id: 'c1',
+      platform: 'youtube',
+      channel: 'live-1',
+      username: 'viewer1',
+      text: '!move Nf3',
+      event: 'chat',
+      timestamp: '2026-12-30T00:00:01Z',
+    };
+    const finalMsgs: ChatMessage[] = [liveMsg];
+    let chatStreamUrl = '';
+    const chatStreamAuths: Array<string | null> = [];
+    let chatAborted = false;
+
+    const mockFetch: FetchFn = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/v1/chats/stream?event=recording')) {
+        const enc = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            setTimeout(() => {
+              const payload = JSON.stringify({
+                id: 'rec-live',
+                event: 'recording',
+                timestamp: '2026-12-30T00:00:04Z',
+                meta: { recording_id: 'rec-live', messages_json: JSON.stringify(finalMsgs) },
+              });
+              controller.enqueue(enc.encode(`event: recording\ndata: ${payload}\n\n`));
+              controller.close();
+            }, 40);
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      if (url.includes('/v1/chats/stream?event=chat')) {
+        chatStreamUrl = url;
+        chatStreamAuths.push(new Headers(init?.headers).get('Authorization'));
+        init?.signal?.addEventListener('abort', () => {
+          chatAborted = true;
+        });
+        const enc = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(enc.encode(`event: chat\ndata: ${JSON.stringify(liveMsg)}\n\n`));
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      if (url.endsWith('/v1/recordings') && init?.method === 'POST') {
+        return Response.json(
+          { id: 'rec-live', start_at: '', end_at: '', filter: {}, done: false, messages: [] },
+          { status: 202 },
+        );
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    const seen: ChatMessage[] = [];
+    const client = new GatewayClient({
+      baseUrl: 'http://gw.local:8080',
+      adminToken: 'tok-live',
+      fetchFn: mockFetch,
+    });
+    const result = await client.recordWindow(
+      3,
+      { events: ['chat'], platforms: ['youtube', 'twitch'], channels: ['live-1'] },
+      undefined,
+      { onChatMessage: (m) => seen.push(m) },
+    );
+
+    expect(result).toEqual(finalMsgs);
+    expect(seen).toEqual([liveMsg]);
+    expect(chatStreamUrl).toContain('event=chat');
+    expect(chatStreamUrl).toContain('platform=youtube%2Ctwitch');
+    expect(chatStreamUrl).toContain('channel=live-1');
+    expect(chatStreamAuths).toEqual(['Bearer tok-live']);
+    expect(chatAborted).toBe(true);
+  });
+
+  test('ignores live chat preview SSE failures so authoritative recording still succeeds', async () => {
+    const msgs: ChatMessage[] = [
+      { id: '1', platform: 'twitch', channel: 'demo', username: 'alice', text: '!move e4', event: 'chat', timestamp: '2026-12-30T00:00:01Z' },
+    ];
+    const ssePayload = JSON.stringify({
+      id: 'rec-safe',
+      event: 'recording',
+      timestamp: '2026-12-30T00:00:04Z',
+      meta: { recording_id: 'rec-safe', messages_json: JSON.stringify(msgs) },
+    });
+
+    const mockFetch: FetchFn = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/v1/chats/stream?event=recording')) {
+        return new Response(sseStream([`event: recording\ndata: ${ssePayload}\n\n`]), { status: 200 });
+      }
+      if (url.includes('/v1/chats/stream?event=chat')) {
+        throw new Error('chat preview stream unreachable');
+      }
+      if (url.endsWith('/v1/recordings') && init?.method === 'POST') {
+        return Response.json({ id: 'rec-safe', start_at: '', end_at: '', filter: {}, done: false, messages: [] }, { status: 202 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    const client = new GatewayClient({ baseUrl: 'http://gw.local:8080', fetchFn: mockFetch });
+    const result = await client.recordWindow(3, { events: ['chat'] }, undefined, {
+      onChatMessage: () => {
+        throw new Error('callback error should not fail recording');
+      },
+    });
+    expect(result).toEqual(msgs);
+  });
 });

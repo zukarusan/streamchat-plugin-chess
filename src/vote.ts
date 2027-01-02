@@ -41,108 +41,133 @@ function parseTimestampMs(raw: string): number {
   return Number.isNaN(ms) ? 0 : ms;
 }
 
+export interface DetailedTallyResult extends TallyResult {
+  entries: WinningMove[];
+}
+
+export class VoteTracker {
+  private readonly prefix: string;
+  private readonly bySan = new Map<string, { uci: string; san: string }>();
+  private readonly bySanLower = new Map<string, { uci: string; san: string } | null>();
+  private readonly byUci = new Map<string, { uci: string; san: string }>();
+  private readonly latestByVoter = new Map<string, VoterEntry>();
+  private nextOrder = 0;
+
+  constructor(fen: string, prefix = '!move ') {
+    this.prefix = prefix;
+    const chess = new Chess(fen);
+    const legal = chess.moves({ verbose: true });
+
+    const registerLower = (key: string, entry: { uci: string; san: string }) => {
+      if (!this.bySanLower.has(key)) {
+        this.bySanLower.set(key, entry);
+        return;
+      }
+      const existing = this.bySanLower.get(key);
+      if (existing && existing.uci !== entry.uci) {
+        this.bySanLower.set(key, null);
+      }
+    };
+
+    for (const m of legal) {
+      const uci = `${m.from}${m.to}${m.promotion ?? ''}`;
+      const entry = { uci, san: m.san };
+      this.bySan.set(m.san, entry);
+      const bare = m.san.replace(/[+#]$/, '');
+      if (!this.bySan.has(bare)) this.bySan.set(bare, entry);
+      registerLower(m.san.toLowerCase(), entry);
+      registerLower(bare.toLowerCase(), entry);
+      this.byUci.set(uci, entry);
+    }
+  }
+
+  add(msg: ChatMessage): { uci: string; san: string } | null {
+    const order = this.nextOrder++;
+    const token = parseMoveCommand(msg.text, this.prefix);
+    if (!token) return null;
+
+    const resolved =
+      this.bySan.get(token) ??
+      this.bySanLower.get(token.toLowerCase()) ??
+      (UCI_RE.test(token) ? this.byUci.get(token.toLowerCase()) : undefined);
+    if (!resolved) return null;
+
+    const userKey = msg.user_id?.trim() || msg.username.trim().toLowerCase();
+    if (!userKey) return null;
+    const voterKey = `${msg.platform.toLowerCase()}\0${userKey}`;
+    const timestampMs = parseTimestampMs(msg.timestamp);
+
+    const prev = this.latestByVoter.get(voterKey);
+    if (
+      !prev ||
+      timestampMs > prev.timestampMs ||
+      (timestampMs === prev.timestampMs && order > prev.order)
+    ) {
+      this.latestByVoter.set(voterKey, {
+        timestampMs,
+        order,
+        uci: resolved.uci,
+        san: resolved.san,
+      });
+    }
+    return resolved;
+  }
+
+  tally(): DetailedTallyResult {
+    const votes = Array.from(this.latestByVoter.values()).sort(
+      (a, b) => a.timestampMs - b.timestampMs || a.order - b.order,
+    );
+
+    const counts: Record<string, number> = {};
+    const meta = new Map<
+      string,
+      { uci: string; san: string; count: number; firstTs: number; firstOrder: number }
+    >();
+
+    for (const v of votes) {
+      counts[v.uci] = (counts[v.uci] ?? 0) + 1;
+      const existing = meta.get(v.uci);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        meta.set(v.uci, {
+          uci: v.uci,
+          san: v.san,
+          count: 1,
+          firstTs: v.timestampMs,
+          firstOrder: v.order,
+        });
+      }
+    }
+
+    const ranked = Array.from(meta.values()).sort(
+      (a, b) => b.count - a.count || a.firstTs - b.firstTs || a.firstOrder - b.firstOrder,
+    );
+    const entries: WinningMove[] = ranked.map((c) => ({
+      uci: c.uci,
+      san: c.san,
+      count: c.count,
+    }));
+
+    return {
+      winner: entries[0] ?? null,
+      counts,
+      validVotes: votes.length,
+      entries,
+    };
+  }
+}
+
 /**
  * Parses, validates, deduplicates (latest-wins per platform + user_id|lowercase username),
  * and tallies chat votes against the given FEN.
  * Ties break by the earliest surviving vote (timestamp, then arrival order).
  */
 export function tallyVotes(messages: ChatMessage[], fen: string, prefix = '!move '): TallyResult {
-  const chess = new Chess(fen);
-  const legal = chess.moves({ verbose: true });
-  const bySan = new Map<string, { uci: string; san: string }>();
-  const bySanLower = new Map<string, { uci: string; san: string } | null>();
-  const byUci = new Map<string, { uci: string; san: string }>();
-
-  const registerLower = (key: string, entry: { uci: string; san: string }) => {
-    if (!bySanLower.has(key)) {
-      bySanLower.set(key, entry);
-      return;
-    }
-    const existing = bySanLower.get(key);
-    if (existing && existing.uci !== entry.uci) {
-      bySanLower.set(key, null);
-    }
-  };
-
-  for (const m of legal) {
-    const uci = `${m.from}${m.to}${m.promotion ?? ''}`;
-    const entry = { uci, san: m.san };
-    bySan.set(m.san, entry);
-    const bare = m.san.replace(/[+#]$/, '');
-    if (!bySan.has(bare)) bySan.set(bare, entry);
-    registerLower(m.san.toLowerCase(), entry);
-    registerLower(bare.toLowerCase(), entry);
-    byUci.set(uci, entry);
+  const tracker = new VoteTracker(fen, prefix);
+  for (const msg of messages) {
+    if (msg) tracker.add(msg);
   }
-
-  const latestByVoter = new Map<string, VoterEntry>();
-
-  for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i];
-    if (!msg) continue;
-    const token = parseMoveCommand(msg.text, prefix);
-    if (!token) continue;
-
-    const resolved =
-      bySan.get(token) ??
-      bySanLower.get(token.toLowerCase()) ??
-      (UCI_RE.test(token) ? byUci.get(token.toLowerCase()) : undefined);
-    if (!resolved) continue;
-
-    const userKey = msg.user_id?.trim() || msg.username.trim().toLowerCase();
-    if (!userKey) continue;
-    const voterKey = `${msg.platform.toLowerCase()}\0${userKey}`;
-    const timestampMs = parseTimestampMs(msg.timestamp);
-
-    const prev = latestByVoter.get(voterKey);
-    if (!prev || timestampMs > prev.timestampMs || (timestampMs === prev.timestampMs && i > prev.order)) {
-      latestByVoter.set(voterKey, {
-        timestampMs,
-        order: i,
-        uci: resolved.uci,
-        san: resolved.san,
-      });
-    }
-  }
-
-  const votes = Array.from(latestByVoter.values()).sort(
-    (a, b) => a.timestampMs - b.timestampMs || a.order - b.order,
-  );
-
-  const counts: Record<string, number> = {};
-  const meta = new Map<string, { uci: string; san: string; count: number; firstTs: number; firstOrder: number }>();
-
-  for (const v of votes) {
-    counts[v.uci] = (counts[v.uci] ?? 0) + 1;
-    const existing = meta.get(v.uci);
-    if (existing) {
-      existing.count += 1;
-    } else {
-      meta.set(v.uci, {
-        uci: v.uci,
-        san: v.san,
-        count: 1,
-        firstTs: v.timestampMs,
-        firstOrder: v.order,
-      });
-    }
-  }
-
-  let best: { uci: string; san: string; count: number; firstTs: number; firstOrder: number } | null = null;
-  for (const cand of meta.values()) {
-    if (
-      !best ||
-      cand.count > best.count ||
-      (cand.count === best.count &&
-        (cand.firstTs < best.firstTs || (cand.firstTs === best.firstTs && cand.firstOrder < best.firstOrder)))
-    ) {
-      best = cand;
-    }
-  }
-
-  return {
-    winner: best ? { uci: best.uci, san: best.san, count: best.count } : null,
-    counts,
-    validVotes: votes.length,
-  };
+  const { winner, counts, validVotes } = tracker.tally();
+  return { winner, counts, validVotes };
 }

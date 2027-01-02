@@ -1,0 +1,1417 @@
+import type { Color, GameState, GameStatus, TimeControl } from './adapters/types.ts';
+import { validateControlHost, type BoardAdapterKind } from './config.ts';
+import type { EngineEvent, MatchPhase, TallyEntry } from './engine.ts';
+
+export const MAX_OVERLAY_CLIENTS = 16;
+export const MAX_POPUPS = 8;
+export const MAX_TALLY_ROWS = 6;
+export const OVERLAY_SSE_HIGH_WATER_MARK = 64;
+
+export const OVERLAY_CSP =
+  "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+export interface OverlayVotePopup {
+  id: number;
+  username: string;
+  platform: string;
+  san: string;
+  uci: string;
+  atMs: number;
+}
+
+export type OverlayTallyEntry = TallyEntry;
+
+export interface OverlaySnapshot {
+  matchTitle: string;
+  votePrefix: string;
+  timeControl: TimeControl;
+  boardAdapter: BoardAdapterKind;
+  phase: MatchPhase;
+  gameId: string | null;
+  fen: string | null;
+  myColor: Color | null;
+  turn: Color | null;
+  moveCount: number;
+  lastMoveUci: string | null;
+  status: GameStatus | null;
+  winner: Color | null;
+  voteDurationSeconds: number | null;
+  voteEndsAtMs: number | null;
+  countdownSeconds: number;
+  popups: OverlayVotePopup[];
+  tally: OverlayTallyEntry[];
+  validVotes: number;
+  lastMove: OverlayTallyEntry | null;
+  emptyWindow: { durationSeconds: number } | null;
+  rematchStatus: string | null;
+}
+
+export interface OverlayHubOptions {
+  matchTitle: string;
+  timeControl: TimeControl;
+  boardAdapter: BoardAdapterKind;
+  votePrefix?: string;
+  keepaliveMs?: number;
+  now?: () => number;
+}
+
+interface OverlayClient {
+  controller: ReadableStreamDefaultController<Uint8Array>;
+  timer: ReturnType<typeof setInterval>;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+}
+
+const DEFAULT_KEEPALIVE_MS = 15_000;
+
+export class OverlayHub {
+  private readonly encoder = new TextEncoder();
+  private readonly clients = new Set<OverlayClient>();
+  private readonly keepaliveMs: number;
+  private readonly now: () => number;
+  private popupSeq = 0;
+  private snapshot: OverlaySnapshot;
+
+  constructor(opts: OverlayHubOptions) {
+    this.keepaliveMs = opts.keepaliveMs ?? DEFAULT_KEEPALIVE_MS;
+    this.now = opts.now ?? Date.now;
+    this.snapshot = {
+      matchTitle: opts.matchTitle,
+      votePrefix: opts.votePrefix !== undefined ? opts.votePrefix : '!move ',
+      timeControl: opts.timeControl,
+      boardAdapter: opts.boardAdapter,
+      phase: 'idle',
+      gameId: null,
+      fen: null,
+      myColor: null,
+      turn: null,
+      moveCount: 0,
+      lastMoveUci: null,
+      status: null,
+      winner: null,
+      voteDurationSeconds: null,
+      voteEndsAtMs: null,
+      countdownSeconds: 0,
+      popups: [],
+      tally: [],
+      validVotes: 0,
+      lastMove: null,
+      emptyWindow: null,
+      rematchStatus: null,
+    };
+  }
+
+  get clientCount(): number {
+    return this.clients.size;
+  }
+
+  getSnapshot(): OverlaySnapshot {
+    const remaining =
+      this.snapshot.voteEndsAtMs !== null
+        ? Math.max(0, Math.ceil((this.snapshot.voteEndsAtMs - this.now()) / 1000))
+        : 0;
+    return {
+      ...this.snapshot,
+      countdownSeconds: this.snapshot.phase === 'voting' ? remaining : 0,
+      popups: this.snapshot.popups.map((p) => ({ ...p })),
+      tally: this.snapshot.tally.map((t) => ({ ...t })),
+      lastMove: this.snapshot.lastMove ? { ...this.snapshot.lastMove } : null,
+      emptyWindow: this.snapshot.emptyWindow ? { ...this.snapshot.emptyWindow } : null,
+    };
+  }
+
+  private applyGameState(state?: GameState): void {
+    if (!state) return;
+    this.snapshot.gameId = state.gameId;
+    this.snapshot.fen = state.fen;
+    this.snapshot.myColor = state.myColor;
+    this.snapshot.turn = state.turn;
+    this.snapshot.moveCount = state.moves.length;
+    this.snapshot.lastMoveUci = state.lastMoveUci ?? null;
+    this.snapshot.status = state.status;
+    this.snapshot.winner = state.winner ?? null;
+  }
+
+  applyEvent(ev: EngineEvent): void {
+    const nowMs = this.now();
+    switch (ev.type) {
+      case 'phase': {
+        this.snapshot.phase = ev.phase;
+        this.applyGameState(ev.state);
+        if (ev.phase === 'rematch') {
+          this.snapshot.rematchStatus = 'Seeking rematch...';
+          this.snapshot.voteEndsAtMs = null;
+          this.snapshot.countdownSeconds = 0;
+          this.snapshot.emptyWindow = null;
+        } else if (ev.phase === 'starting' || ev.phase === 'matchmaking' || ev.phase === 'idle') {
+          this.snapshot.voteDurationSeconds = null;
+          this.snapshot.voteEndsAtMs = null;
+          this.snapshot.countdownSeconds = 0;
+          this.snapshot.emptyWindow = null;
+          this.snapshot.popups = [];
+          this.snapshot.tally = [];
+          this.snapshot.validVotes = 0;
+          if (ev.phase === 'starting' || ev.phase === 'idle') {
+            this.snapshot.rematchStatus = null;
+            this.snapshot.lastMove = null;
+          }
+        } else if (
+          ev.phase === 'waiting_turn' ||
+          ev.phase === 'voting' ||
+          ev.phase === 'submitting' ||
+          ev.phase === 'game_over'
+        ) {
+          if (ev.phase !== 'voting') {
+            this.snapshot.voteEndsAtMs = null;
+            this.snapshot.countdownSeconds = 0;
+            this.snapshot.emptyWindow = null;
+          }
+          this.snapshot.rematchStatus = null;
+        }
+        this.broadcast('match_state', this.getSnapshot());
+        break;
+      }
+      case 'vote_window_start': {
+        this.snapshot.phase = 'voting';
+        this.snapshot.fen = ev.fen;
+        this.snapshot.voteDurationSeconds = ev.durationSeconds;
+        this.snapshot.voteEndsAtMs = nowMs + ev.durationSeconds * 1000;
+        this.snapshot.countdownSeconds = ev.durationSeconds;
+        this.snapshot.popups = [];
+        this.snapshot.tally = [];
+        this.snapshot.validVotes = 0;
+        this.snapshot.rematchStatus = null;
+        this.broadcast('countdown', {
+          durationSeconds: ev.durationSeconds,
+          voteEndsAtMs: this.snapshot.voteEndsAtMs,
+          countdownSeconds: ev.durationSeconds,
+          fen: ev.fen,
+        });
+        break;
+      }
+      case 'vote_popup': {
+        this.snapshot.emptyWindow = null;
+        const popup: OverlayVotePopup = {
+          id: ++this.popupSeq,
+          username: ev.username,
+          platform: ev.platform,
+          san: ev.san,
+          uci: ev.uci,
+          atMs: nowMs,
+        };
+        this.snapshot.popups = [popup, ...this.snapshot.popups].slice(0, MAX_POPUPS);
+        this.broadcast('vote_popup', popup);
+        break;
+      }
+      case 'tally': {
+        this.snapshot.tally = ev.entries.slice(0, MAX_TALLY_ROWS).map((e) => ({ ...e }));
+        this.snapshot.validVotes = ev.validVotes;
+        this.broadcast('tally', {
+          entries: this.snapshot.tally,
+          validVotes: ev.validVotes,
+        });
+        break;
+      }
+      case 'empty_window': {
+        this.snapshot.voteEndsAtMs = null;
+        this.snapshot.countdownSeconds = 0;
+        this.snapshot.emptyWindow = { durationSeconds: ev.durationSeconds };
+        this.broadcast('empty_window', { durationSeconds: ev.durationSeconds });
+        break;
+      }
+      case 'move_submitted': {
+        this.snapshot.voteEndsAtMs = null;
+        this.snapshot.countdownSeconds = 0;
+        this.snapshot.emptyWindow = null;
+        this.snapshot.lastMove = { ...ev.move };
+        this.applyGameState(ev.state);
+        this.broadcast('move_submitted', {
+          move: { ...ev.move },
+          snapshot: this.getSnapshot(),
+        });
+        break;
+      }
+      case 'game_over': {
+        this.snapshot.phase = 'game_over';
+        this.snapshot.voteEndsAtMs = null;
+        this.snapshot.countdownSeconds = 0;
+        this.snapshot.emptyWindow = null;
+        this.snapshot.rematchStatus = null;
+        this.applyGameState(ev.state);
+        this.broadcast('game_over', {
+          status: ev.state.status,
+          winner: ev.state.winner ?? null,
+          snapshot: this.getSnapshot(),
+        });
+        break;
+      }
+    }
+  }
+
+  resetForAdapterSwitch(boardAdapter: BoardAdapterKind, timeControl?: TimeControl): void {
+    this.snapshot = {
+      matchTitle: this.snapshot.matchTitle,
+      votePrefix: this.snapshot.votePrefix,
+      timeControl: timeControl ?? this.snapshot.timeControl,
+      boardAdapter,
+      phase: 'idle',
+      gameId: null,
+      fen: null,
+      myColor: null,
+      turn: null,
+      moveCount: 0,
+      lastMoveUci: null,
+      status: null,
+      winner: null,
+      voteDurationSeconds: null,
+      voteEndsAtMs: null,
+      countdownSeconds: 0,
+      popups: [],
+      tally: [],
+      validVotes: 0,
+      lastMove: null,
+      emptyWindow: null,
+      rematchStatus: null,
+    };
+    this.broadcast('snapshot', this.getSnapshot());
+  }
+
+  private removeClient(client: OverlayClient): void {
+    clearInterval(client.timer);
+    if (client.signal && client.onAbort) {
+      client.signal.removeEventListener('abort', client.onAbort);
+    }
+    this.clients.delete(client);
+  }
+
+  private evictClient(client: OverlayClient): void {
+    this.removeClient(client);
+    try {
+      client.controller.close();
+    } catch {
+      // Ignore already-closed stream controller.
+    }
+  }
+
+  private sendRaw(client: OverlayClient, chunk: Uint8Array): void {
+    if (client.controller.desiredSize !== null && client.controller.desiredSize <= 0) {
+      this.evictClient(client);
+      return;
+    }
+    try {
+      client.controller.enqueue(chunk);
+    } catch {
+      this.evictClient(client);
+    }
+  }
+
+  private broadcast(eventName: string, payload: unknown): void {
+    if (this.clients.size === 0) return;
+    const chunk = this.encoder.encode(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+    for (const client of Array.from(this.clients)) {
+      this.sendRaw(client, chunk);
+    }
+  }
+
+  subscribe(signal?: AbortSignal): ReadableStream<Uint8Array> | null {
+    if (this.clients.size >= MAX_OVERLAY_CLIENTS) {
+      return null;
+    }
+
+    let client: OverlayClient | null = null;
+    return new ReadableStream<Uint8Array>(
+      {
+        start: (controller) => {
+          if (signal?.aborted) {
+            controller.close();
+            return;
+          }
+          const pingChunk = this.encoder.encode(': ping\n\n');
+          const timer = setInterval(() => {
+            if (client) {
+              this.sendRaw(client, pingChunk);
+            }
+          }, this.keepaliveMs);
+          (timer as { unref?: () => void }).unref?.();
+          const entry: OverlayClient = { controller, timer };
+          if (signal) {
+            const onAbort = () => {
+              this.evictClient(entry);
+            };
+            entry.signal = signal;
+            entry.onAbort = onAbort;
+            signal.addEventListener('abort', onAbort, { once: true });
+          }
+          client = entry;
+          this.clients.add(entry);
+          const snapChunk = this.encoder.encode(
+            `event: snapshot\ndata: ${JSON.stringify(this.getSnapshot())}\n\n`,
+          );
+          this.sendRaw(entry, snapChunk);
+        },
+        cancel: () => {
+          if (client) {
+            this.removeClient(client);
+          }
+        },
+      },
+      new CountQueuingStrategy({ highWaterMark: OVERLAY_SSE_HIGH_WATER_MARK }),
+    );
+  }
+
+  closeAll(): void {
+    for (const client of Array.from(this.clients)) {
+      this.evictClient(client);
+    }
+  }
+}
+
+export const OVERLAY_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Community Chess Overlay</title>
+  <link rel="stylesheet" href="/overlay.css">
+  <script src="/overlay.js" defer></script>
+</head>
+<body>
+  <div id="overlay-root" class="overlay-root">
+    <header class="card overlay-banner">
+      <div class="banner-top">
+        <div class="title-group">
+          <h1 id="match-title" class="match-title">Community Chess</h1>
+          <span id="time-control" class="badge badge-tc">blitz</span>
+          <span id="board-adapter" class="badge badge-adapter">lichess</span>
+        </div>
+        <div class="status-group">
+          <span id="turn-info" class="meta-text">Waiting for match</span>
+          <span id="phase-badge" class="badge badge-phase phase-idle">IDLE</span>
+        </div>
+      </div>
+      <div id="countdown-row" class="countdown-row is-hidden">
+        <div class="countdown-head">
+          <span id="countdown-label" class="countdown-label">Vote now! Type !move &lt;SAN/UCI&gt;</span>
+          <span id="countdown-timer" class="countdown-timer">0.0s</span>
+        </div>
+        <progress id="countdown-progress" class="countdown-progress" max="100" value="0"></progress>
+      </div>
+      <div id="announcement-banner" class="announcement is-hidden" role="status"></div>
+    </header>
+
+    <main class="overlay-main">
+      <section id="board-panel" class="card board-panel" aria-label="Chessboard">
+        <div id="chess-board" class="chess-board"></div>
+        <div id="board-caption" class="board-caption">Waiting for live board...</div>
+      </section>
+
+      <aside class="side-panel">
+        <section id="tally-card" class="card side-card">
+          <div class="card-header">
+            <h2 class="card-title">Move Tally</h2>
+            <span id="valid-votes-badge" class="badge badge-votes">0 votes</span>
+          </div>
+          <ol id="tally-list" class="tally-list"></ol>
+          <p id="tally-empty" class="empty-note">No votes yet</p>
+        </section>
+
+        <section id="popup-card" class="card side-card">
+          <div class="card-header">
+            <h2 class="card-title">Live Votes</h2>
+            <span id="last-move-badge" class="meta-text"></span>
+          </div>
+          <ul id="popup-list" class="popup-list"></ul>
+          <p id="popup-empty" class="empty-note">Waiting for viewer moves</p>
+        </section>
+      </aside>
+    </main>
+  </div>
+</body>
+</html>
+`;
+
+export const OVERLAY_CSS = `*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  color: #f4f7fb;
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.overlay-root {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  max-width: 1080px;
+  margin: 0 auto;
+}
+
+.overlay-root.board-hidden #board-panel {
+  display: none;
+}
+
+.overlay-root.board-hidden .overlay-main {
+  justify-content: flex-end;
+}
+
+.card {
+  background: rgba(15, 20, 30, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 14px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(8px);
+}
+
+.overlay-banner {
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.banner-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.title-group, .status-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.match-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.meta-text {
+  font-size: 13px;
+  color: #b7c4d8;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.badge-tc {
+  background: rgba(56, 189, 248, 0.2);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.4);
+}
+
+.badge-adapter {
+  background: rgba(167, 139, 250, 0.2);
+  color: #ddd6fe;
+  border: 1px solid rgba(167, 139, 250, 0.35);
+}
+
+.badge-votes {
+  background: rgba(34, 197, 94, 0.18);
+  color: #86efac;
+  border: 1px solid rgba(34, 197, 94, 0.35);
+}
+
+.badge-phase {
+  background: rgba(148, 163, 184, 0.22);
+  color: #e2e8f0;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+}
+
+.badge-phase.phase-voting {
+  background: rgba(34, 197, 94, 0.24);
+  color: #bbf7d0;
+  border-color: rgba(34, 197, 94, 0.55);
+}
+
+.badge-phase.phase-matchmaking,
+.badge-phase.phase-rematch {
+  background: rgba(250, 204, 21, 0.2);
+  color: #fef08a;
+  border-color: rgba(250, 204, 21, 0.45);
+}
+
+.badge-phase.phase-game_over {
+  background: rgba(248, 113, 113, 0.22);
+  color: #fecaca;
+  border-color: rgba(248, 113, 113, 0.5);
+}
+
+.countdown-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.countdown-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.countdown-timer {
+  font-variant-numeric: tabular-nums;
+  font-size: 16px;
+  font-weight: 800;
+  color: #86efac;
+}
+
+.countdown-progress {
+  width: 100%;
+  height: 10px;
+  border: none;
+  border-radius: 999px;
+  overflow: hidden;
+  appearance: none;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.countdown-progress::-webkit-progress-bar {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 999px;
+}
+
+.countdown-progress::-webkit-progress-value {
+  background: linear-gradient(90deg, #22c55e, #38bdf8);
+  border-radius: 999px;
+}
+
+.announcement {
+  padding: 8px 12px;
+  border-radius: 10px;
+  font-size: 14px;
+  font-weight: 600;
+  background: rgba(56, 189, 248, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: #e0f2fe;
+}
+
+.announcement.warn {
+  background: rgba(245, 158, 11, 0.2);
+  border-color: rgba(245, 158, 11, 0.48);
+  color: #fef3c7;
+}
+
+.announcement.result {
+  background: rgba(248, 113, 113, 0.2);
+  border-color: rgba(248, 113, 113, 0.5);
+  color: #fee2e2;
+}
+
+.is-hidden {
+  display: none;
+}
+
+.overlay-main {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+}
+
+.board-panel {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.chess-board {
+  display: grid;
+  grid-template-columns: repeat(8, 56px);
+  grid-template-rows: repeat(8, 56px);
+  border-radius: 8px;
+  overflow: hidden;
+  border: 2px solid rgba(255, 255, 255, 0.2);
+}
+
+.sq {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+}
+
+.sq-light {
+  background: #e8dcc4;
+  color: #4f4636;
+}
+
+.sq-dark {
+  background: #7b9669;
+  color: #f3f7ef;
+}
+
+.sq-last.sq-light {
+  background: #f5e67a;
+}
+
+.sq-last.sq-dark {
+  background: #bbc94b;
+}
+
+.piece {
+  font-size: 40px;
+  line-height: 1;
+}
+
+.piece-w {
+  color: #ffffff;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
+}
+
+.piece-b {
+  color: #141820;
+  text-shadow: 0 1px 2px rgba(255, 255, 255, 0.35);
+}
+
+.coord {
+  position: absolute;
+  font-size: 10px;
+  font-weight: 700;
+  opacity: 0.78;
+}
+
+.coord-rank {
+  top: 2px;
+  left: 3px;
+}
+
+.coord-file {
+  bottom: 2px;
+  right: 3px;
+}
+
+.board-caption {
+  font-size: 12px;
+  color: #b7c4d8;
+  text-align: center;
+}
+
+.side-panel {
+  flex: 1 1 320px;
+  max-width: 420px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.side-card {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.card-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.tally-list, .popup-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.tally-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tally-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.tally-san {
+  color: #f8fafc;
+}
+
+.tally-count {
+  color: #93c5fd;
+  font-variant-numeric: tabular-nums;
+}
+
+.tally-bar {
+  width: 100%;
+  height: 6px;
+  border: none;
+  border-radius: 999px;
+  overflow: hidden;
+  appearance: none;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.tally-bar::-webkit-progress-bar {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.tally-bar::-webkit-progress-value {
+  background: linear-gradient(90deg, #38bdf8, #818cf8);
+}
+
+.popup-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 13px;
+}
+
+.popup-main {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.popup-user {
+  font-weight: 700;
+  color: #fde68a;
+}
+
+.popup-move {
+  font-weight: 700;
+  color: #86efac;
+}
+
+.popup-platform {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.22);
+  color: #cbd5e1;
+}
+
+.empty-note {
+  margin: 0;
+  font-size: 13px;
+  color: #94a3b8;
+}
+`;
+
+export const OVERLAY_JS = `(function () {
+  'use strict';
+
+  var PIECE_GLYPHS = {
+    K: '\\u2654', Q: '\\u2655', R: '\\u2656', B: '\\u2657', N: '\\u2658', P: '\\u2659',
+    k: '\\u265A', q: '\\u265B', r: '\\u265C', b: '\\u265D', n: '\\u265E', p: '\\u265F'
+  };
+  var FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+  var MAX_POPUPS = ${MAX_POPUPS};
+  var MAX_TALLY = ${MAX_TALLY_ROWS};
+
+  var rootEl = document.getElementById('overlay-root');
+  var titleEl = document.getElementById('match-title');
+  var tcEl = document.getElementById('time-control');
+  var adapterEl = document.getElementById('board-adapter');
+  var turnInfoEl = document.getElementById('turn-info');
+  var phaseEl = document.getElementById('phase-badge');
+  var countdownRowEl = document.getElementById('countdown-row');
+  var countdownLabelEl = document.getElementById('countdown-label');
+  var countdownTimerEl = document.getElementById('countdown-timer');
+  var countdownProgressEl = document.getElementById('countdown-progress');
+  var announcementEl = document.getElementById('announcement-banner');
+  var boardEl = document.getElementById('chess-board');
+  var boardCaptionEl = document.getElementById('board-caption');
+  var validVotesEl = document.getElementById('valid-votes-badge');
+  var tallyListEl = document.getElementById('tally-list');
+  var tallyEmptyEl = document.getElementById('tally-empty');
+  var lastMoveEl = document.getElementById('last-move-badge');
+  var popupListEl = document.getElementById('popup-list');
+  var popupEmptyEl = document.getElementById('popup-empty');
+
+  var params = new URLSearchParams(window.location.search);
+  var hideBoard = params.get('board') === '0';
+  if (hideBoard && rootEl) {
+    rootEl.classList.add('board-hidden');
+  }
+
+  var state = {
+    matchTitle: 'Community Chess',
+    votePrefix: '!move ',
+    timeControl: 'blitz',
+    boardAdapter: 'lichess',
+    phase: 'idle',
+    fen: null,
+    myColor: null,
+    turn: null,
+    moveCount: 0,
+    lastMoveUci: null,
+    status: null,
+    winner: null,
+    voteDurationSeconds: null,
+    voteEndsAtMs: null,
+    countdownSeconds: 0,
+    popups: [],
+    tally: [],
+    validVotes: 0,
+    lastMove: null,
+    emptyWindow: null,
+    rematchStatus: null
+  };
+
+  function clearChildren(node) {
+    while (node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  function formatPhaseLabel(phase) {
+    return String(phase || 'idle').replace(/_/g, ' ').toUpperCase();
+  }
+
+  function parseFenGrid(fen) {
+    var grid = [];
+    for (var r = 0; r < 8; r++) {
+      grid.push([null, null, null, null, null, null, null, null]);
+    }
+    if (!fen || typeof fen !== 'string') return grid;
+    var placement = fen.split(' ')[0] || '';
+    var ranks = placement.split('/');
+    if (ranks.length !== 8) return grid;
+    for (var row = 0; row < 8; row++) {
+      var col = 0;
+      var line = ranks[row];
+      for (var i = 0; i < line.length && col < 8; i++) {
+        var ch = line[i];
+        if (ch >= '1' && ch <= '8') {
+          col += parseInt(ch, 10);
+        } else if (PIECE_GLYPHS[ch]) {
+          grid[row][col] = ch;
+          col += 1;
+        }
+      }
+    }
+    return grid;
+  }
+
+  function renderBoard() {
+    if (hideBoard || !boardEl) return;
+    clearChildren(boardEl);
+    var grid = parseFenGrid(state.fen);
+    var flipped = state.myColor === 'black';
+    var fromSq = state.lastMoveUci && state.lastMoveUci.length >= 4 ? state.lastMoveUci.slice(0, 2) : '';
+    var toSq = state.lastMoveUci && state.lastMoveUci.length >= 4 ? state.lastMoveUci.slice(2, 4) : '';
+
+    for (var vr = 0; vr < 8; vr++) {
+      for (var vc = 0; vc < 8; vc++) {
+        var boardRow = flipped ? 7 - vr : vr;
+        var boardCol = flipped ? 7 - vc : vc;
+        var sqName = FILES[boardCol] + String(8 - boardRow);
+        var isLight = (boardRow + boardCol) % 2 === 0;
+        var cell = document.createElement('div');
+        cell.className = 'sq ' + (isLight ? 'sq-light' : 'sq-dark');
+        if (sqName === fromSq || sqName === toSq) {
+          cell.classList.add('sq-last');
+        }
+        cell.setAttribute('data-square', sqName);
+
+        if (vc === 0) {
+          var rLabel = document.createElement('span');
+          rLabel.className = 'coord coord-rank';
+          rLabel.textContent = String(8 - boardRow);
+          cell.appendChild(rLabel);
+        }
+        if (vr === 7) {
+          var fLabel = document.createElement('span');
+          fLabel.className = 'coord coord-file';
+          fLabel.textContent = FILES[boardCol];
+          cell.appendChild(fLabel);
+        }
+
+        var piece = grid[boardRow][boardCol];
+        if (piece) {
+          var pEl = document.createElement('span');
+          var isWhite = piece === piece.toUpperCase();
+          pEl.className = 'piece ' + (isWhite ? 'piece-w' : 'piece-b');
+          pEl.textContent = PIECE_GLYPHS[piece];
+          cell.appendChild(pEl);
+        }
+        boardEl.appendChild(cell);
+      }
+    }
+
+    if (boardCaptionEl) {
+      if (!state.fen) {
+        boardCaptionEl.textContent = 'Waiting for live board...';
+      } else {
+        var sideText = state.myColor ? 'Playing as ' + state.myColor : 'Live board';
+        var moveText = 'Ply ' + String(state.moveCount || 0);
+        boardCaptionEl.textContent = sideText + ' \\u2022 ' + moveText;
+      }
+    }
+  }
+
+  function renderCountdown() {
+    if (!countdownRowEl || !countdownTimerEl || !countdownProgressEl) return;
+    if (countdownLabelEl) {
+      var trimmedPrefix = typeof state.votePrefix === 'string' ? state.votePrefix.trim() : '!move';
+      countdownLabelEl.textContent = trimmedPrefix
+        ? 'Vote now! Type ' + trimmedPrefix + ' <SAN/UCI>'
+        : 'Vote now! Type <SAN/UCI>';
+    }
+    if (state.phase !== 'voting' || !state.voteEndsAtMs || !state.voteDurationSeconds) {
+      countdownRowEl.classList.add('is-hidden');
+      countdownTimerEl.textContent = '0.0s';
+      countdownProgressEl.value = 0;
+      return;
+    }
+    var remainingMs = Math.max(0, state.voteEndsAtMs - Date.now());
+    var maxMs = Math.max(1, state.voteDurationSeconds * 1000);
+    var clampedMs = Math.min(remainingMs, maxMs);
+    countdownRowEl.classList.remove('is-hidden');
+    countdownTimerEl.textContent = (clampedMs / 1000).toFixed(1) + 's';
+    countdownProgressEl.max = 100;
+    countdownProgressEl.value = Math.round((clampedMs / maxMs) * 100);
+  }
+
+  function renderAnnouncement() {
+    if (!announcementEl) return;
+    announcementEl.className = 'announcement';
+    if (state.phase === 'game_over') {
+      var resultMsg = 'Game Over \\u2014 ' + String(state.status || 'finished');
+      if (state.winner) {
+        resultMsg += ' (' + state.winner + ' won)';
+      }
+      announcementEl.classList.add('result');
+      announcementEl.textContent = resultMsg;
+      return;
+    }
+    if (state.phase === 'rematch' || state.rematchStatus) {
+      announcementEl.classList.add('warn');
+      announcementEl.textContent = state.rematchStatus || 'Seeking rematch...';
+      return;
+    }
+    if (state.phase === 'matchmaking') {
+      announcementEl.classList.add('warn');
+      announcementEl.textContent = 'Finding opponent... voting opens once game is live';
+      return;
+    }
+    if (state.emptyWindow) {
+      announcementEl.classList.add('warn');
+      announcementEl.textContent = 'No valid votes \\u2014 retrying...';
+      return;
+    }
+    announcementEl.classList.add('is-hidden');
+    announcementEl.textContent = '';
+  }
+
+  function renderTally() {
+    if (!tallyListEl || !tallyEmptyEl || !validVotesEl) return;
+    var total = Number(state.validVotes || 0);
+    validVotesEl.textContent = String(total) + (total === 1 ? ' vote' : ' votes');
+    clearChildren(tallyListEl);
+    var rows = Array.isArray(state.tally) ? state.tally.slice(0, MAX_TALLY) : [];
+    if (rows.length === 0) {
+      tallyEmptyEl.classList.remove('is-hidden');
+      return;
+    }
+    tallyEmptyEl.classList.add('is-hidden');
+    for (var i = 0; i < rows.length; i++) {
+      var entry = rows[i];
+      var li = document.createElement('li');
+      li.className = 'tally-item';
+
+      var row = document.createElement('div');
+      row.className = 'tally-row';
+
+      var san = document.createElement('span');
+      san.className = 'tally-san';
+      san.textContent = String(entry.san || entry.uci || '');
+
+      var cnt = document.createElement('span');
+      cnt.className = 'tally-count';
+      var countNum = Number(entry.count || 0);
+      cnt.textContent = String(countNum) + (countNum === 1 ? ' vote' : ' votes');
+
+      row.appendChild(san);
+      row.appendChild(cnt);
+
+      var bar = document.createElement('progress');
+      bar.className = 'tally-bar';
+      bar.max = Math.max(1, total);
+      bar.value = Math.min(Math.max(0, countNum), Math.max(1, total));
+
+      li.appendChild(row);
+      li.appendChild(bar);
+      tallyListEl.appendChild(li);
+    }
+  }
+
+  function renderPopups() {
+    if (!popupListEl || !popupEmptyEl) return;
+    if (lastMoveEl) {
+      lastMoveEl.textContent = state.lastMove
+        ? 'Last: ' + String(state.lastMove.san) + ' (' + String(state.lastMove.count) + ')'
+        : '';
+    }
+    clearChildren(popupListEl);
+    var items = Array.isArray(state.popups) ? state.popups.slice(0, MAX_POPUPS) : [];
+    if (items.length === 0) {
+      popupEmptyEl.classList.remove('is-hidden');
+      return;
+    }
+    popupEmptyEl.classList.add('is-hidden');
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i];
+      var li = document.createElement('li');
+      li.className = 'popup-item';
+
+      var main = document.createElement('span');
+      main.className = 'popup-main';
+
+      var userSpan = document.createElement('span');
+      userSpan.className = 'popup-user';
+      userSpan.textContent = '@' + String(item.username || 'viewer');
+
+      var arrowText = document.createTextNode(' \\u2192 ');
+
+      var moveSpan = document.createElement('span');
+      moveSpan.className = 'popup-move';
+      moveSpan.textContent = String(item.san || item.uci || '');
+
+      main.appendChild(userSpan);
+      main.appendChild(arrowText);
+      main.appendChild(moveSpan);
+
+      var plat = document.createElement('span');
+      plat.className = 'popup-platform';
+      plat.textContent = String(item.platform || 'chat');
+
+      li.appendChild(main);
+      li.appendChild(plat);
+      popupListEl.appendChild(li);
+    }
+  }
+
+  function renderAll() {
+    if (titleEl) titleEl.textContent = String(state.matchTitle || 'Community Chess');
+    if (tcEl) tcEl.textContent = String(state.timeControl || 'blitz');
+    if (adapterEl) adapterEl.textContent = String(state.boardAdapter || 'lichess');
+    if (phaseEl) {
+      phaseEl.textContent = formatPhaseLabel(state.phase);
+      phaseEl.className = 'badge badge-phase phase-' + String(state.phase || 'idle');
+    }
+    if (turnInfoEl) {
+      if (state.myColor && state.turn) {
+        var whose = state.turn === state.myColor ? 'Chat turn' : 'Opponent turn';
+        turnInfoEl.textContent = whose + ' (' + state.myColor + ') \\u2022 Move ' + String(Math.floor((state.moveCount || 0) / 2) + 1);
+      } else {
+        turnInfoEl.textContent = 'Waiting for match';
+      }
+    }
+    renderCountdown();
+    renderAnnouncement();
+    renderBoard();
+    renderTally();
+    renderPopups();
+  }
+
+  function applySnapshot(next) {
+    if (!next || typeof next !== 'object') return;
+    Object.assign(state, next);
+    renderAll();
+  }
+
+  function safeParse(raw) {
+    try {
+      return JSON.parse(raw);
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  var es = new EventSource('/overlay/events');
+  es.addEventListener('snapshot', function (ev) {
+    applySnapshot(safeParse(ev.data));
+  });
+  es.addEventListener('match_state', function (ev) {
+    applySnapshot(safeParse(ev.data));
+  });
+  es.addEventListener('countdown', function (ev) {
+    var data = safeParse(ev.data);
+    if (!data) return;
+    state.phase = 'voting';
+    state.rematchStatus = null;
+    state.voteDurationSeconds = data.durationSeconds;
+    state.voteEndsAtMs = data.voteEndsAtMs;
+    state.countdownSeconds = data.countdownSeconds;
+    if (data.fen) state.fen = data.fen;
+    state.popups = [];
+    state.tally = [];
+    state.validVotes = 0;
+    renderAll();
+  });
+  es.addEventListener('vote_popup', function (ev) {
+    var data = safeParse(ev.data);
+    if (!data) return;
+    state.emptyWindow = null;
+    state.popups = [data].concat(state.popups || []).slice(0, MAX_POPUPS);
+    renderAnnouncement();
+    renderPopups();
+  });
+  es.addEventListener('tally', function (ev) {
+    var data = safeParse(ev.data);
+    if (!data) return;
+    state.tally = Array.isArray(data.entries) ? data.entries.slice(0, MAX_TALLY) : [];
+    state.validVotes = Number(data.validVotes || 0);
+    renderTally();
+  });
+  es.addEventListener('empty_window', function (ev) {
+    var data = safeParse(ev.data);
+    if (!data) return;
+    state.voteEndsAtMs = null;
+    state.countdownSeconds = 0;
+    state.emptyWindow = { durationSeconds: data.durationSeconds };
+    renderCountdown();
+    renderAnnouncement();
+  });
+  es.addEventListener('move_submitted', function (ev) {
+    var data = safeParse(ev.data);
+    if (!data) return;
+    if (data.snapshot) {
+      applySnapshot(data.snapshot);
+    } else if (data.move) {
+      state.lastMove = data.move;
+      renderAll();
+    }
+  });
+  es.addEventListener('game_over', function (ev) {
+    var data = safeParse(ev.data);
+    if (!data) return;
+    if (data.snapshot) {
+      applySnapshot(data.snapshot);
+    } else {
+      state.phase = 'game_over';
+      state.status = data.status || 'finished';
+      state.winner = data.winner || null;
+      renderAll();
+    }
+  });
+
+  setInterval(renderCountdown, 250);
+  renderAll();
+})();
+`;
+
+const BASE_SECURITY_HEADERS: Record<string, string> = {
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+  'cache-control': 'no-store',
+};
+
+function jsonResponse(
+  status: number,
+  body: unknown,
+  extraHeaders?: Record<string, string>,
+): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json',
+      ...BASE_SECURITY_HEADERS,
+      ...extraHeaders,
+    },
+  });
+}
+
+function isOriginAllowed(originHeader: string, reqUrl: string, allowedHosts?: Set<string>): boolean {
+  const normalized = originHeader.trim().toLowerCase();
+  if (!normalized) return false;
+  if (allowedHosts) {
+    for (const host of allowedHosts) {
+      if (normalized === `http://${host}`) {
+        return true;
+      }
+    }
+    return false;
+  }
+  try {
+    return normalized === new URL(reqUrl).origin.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+export function createOverlayHandler(opts: {
+  hub: OverlayHub;
+  allowedHosts?: Set<string>;
+}): (req: Request) => Promise<Response> {
+  const { hub, allowedHosts } = opts;
+
+  return async (req: Request): Promise<Response> => {
+    if (allowedHosts) {
+      const hostHeader = req.headers.get('host')?.trim().toLowerCase() ?? '';
+      if (!hostHeader || !allowedHosts.has(hostHeader)) {
+        return jsonResponse(403, { error: 'forbidden' });
+      }
+    }
+
+    const secFetchSite = req.headers.get('sec-fetch-site')?.trim().toLowerCase();
+    if (secFetchSite === 'cross-site') {
+      return jsonResponse(403, { error: 'forbidden' });
+    }
+
+    const originHeader = req.headers.get('origin');
+    if (originHeader !== null && !isOriginAllowed(originHeader, req.url, allowedHosts)) {
+      return jsonResponse(403, { error: 'forbidden' });
+    }
+
+    let pathname: string;
+    try {
+      pathname = new URL(req.url).pathname;
+    } catch {
+      return jsonResponse(400, { error: 'Invalid request URL' });
+    }
+
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      return jsonResponse(405, { error: 'method not allowed' }, { allow: 'GET, HEAD' });
+    }
+
+    const isHead = req.method === 'HEAD';
+
+    switch (pathname) {
+      case '/overlay':
+        return new Response(isHead ? null : OVERLAY_HTML, {
+          status: 200,
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'content-security-policy': OVERLAY_CSP,
+            ...BASE_SECURITY_HEADERS,
+          },
+        });
+      case '/overlay.css':
+        return new Response(isHead ? null : OVERLAY_CSS, {
+          status: 200,
+          headers: {
+            'content-type': 'text/css; charset=utf-8',
+            ...BASE_SECURITY_HEADERS,
+          },
+        });
+      case '/overlay.js':
+        return new Response(isHead ? null : OVERLAY_JS, {
+          status: 200,
+          headers: {
+            'content-type': 'application/javascript; charset=utf-8',
+            ...BASE_SECURITY_HEADERS,
+          },
+        });
+      case '/overlay/events': {
+        if (isHead) {
+          return new Response(null, {
+            status: 200,
+            headers: {
+              'content-type': 'text/event-stream; charset=utf-8',
+              ...BASE_SECURITY_HEADERS,
+            },
+          });
+        }
+        const stream = hub.subscribe(req.signal);
+        if (!stream) {
+          return jsonResponse(503, { error: 'Too many overlay clients' });
+        }
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            'content-type': 'text/event-stream; charset=utf-8',
+            ...BASE_SECURITY_HEADERS,
+          },
+        });
+      }
+      case '/healthz':
+        return new Response(isHead ? null : JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            ...BASE_SECURITY_HEADERS,
+          },
+        });
+      default:
+        return jsonResponse(404, { error: 'not found' });
+    }
+  };
+}
+
+export interface OverlayServerHandle {
+  url: string;
+  port: number;
+  stop: () => Promise<void>;
+}
+
+export function startOverlayServer(opts: {
+  host: string;
+  port: number;
+  hub: OverlayHub;
+}): OverlayServerHandle {
+  const host = validateControlHost(opts.host);
+  const allowedHosts = new Set<string>();
+  const handler = createOverlayHandler({
+    hub: opts.hub,
+    allowedHosts,
+  });
+  const server = Bun.serve({
+    hostname: host,
+    port: opts.port,
+    idleTimeout: 0,
+    fetch: handler,
+  });
+  const actualPort = server.port ?? opts.port;
+  allowedHosts.add(`127.0.0.1:${actualPort}`);
+  allowedHosts.add(`localhost:${actualPort}`);
+  allowedHosts.add(`[::1]:${actualPort}`);
+  return {
+    url: server.url.toString().replace(/\/+$/, ''),
+    port: actualPort,
+    stop: async () => {
+      opts.hub.closeAll();
+      await server.stop(true);
+    },
+  };
+}

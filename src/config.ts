@@ -26,7 +26,13 @@ export interface Config {
   controlHost: string;
   controlPort: number | null;
   controlToken: string;
+  overlayHost: string;
+  overlayPort: number | null;
+  overlayMatchTitle: string;
 }
+
+const MAX_OVERLAY_MATCH_TITLE_LENGTH = 80;
+const DEFAULT_OVERLAY_MATCH_TITLE = 'Community Chess';
 
 const TIME_CONTROLS = new Set<TimeControl>(['bullet', 'blitz', 'rapid']);
 const ADAPTERS = new Set<BoardAdapterKind>(['lichess', 'chesscom']);
@@ -53,12 +59,12 @@ export function parseBoardAdapter(raw: unknown): BoardAdapterKind {
   return normalized as BoardAdapterKind;
 }
 
-function parseControlPort(raw: string | undefined): number | null {
+function parseOptionalPort(name: string, raw: string | undefined): number | null {
   if (raw === undefined || raw.trim() === '') return null;
   const trimmed = raw.trim();
   const n = Number(trimmed);
   if (!/^\d+$/.test(trimmed) || !Number.isInteger(n) || n < 1 || n > 65535) {
-    throw new Error(`Invalid control port: expected integer in 1..65535, got "${raw}"`);
+    throw new Error(`Invalid ${name}: expected integer in 1..65535, got "${raw}"`);
   }
   return n;
 }
@@ -148,8 +154,23 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     env.PLUGIN_CONTROL_PORT !== undefined && env.PLUGIN_CONTROL_PORT.trim() !== ''
       ? env.PLUGIN_CONTROL_PORT
       : env.CONTROL_PORT;
-  const controlPort = parseControlPort(controlPortRaw);
+  const controlPort = parseOptionalPort('control port', controlPortRaw);
   const controlToken = (env.PLUGIN_CONTROL_TOKEN || '').trim();
+
+  const overlayHost = validateControlHost(
+    env.PLUGIN_OVERLAY_HOST !== undefined && env.PLUGIN_OVERLAY_HOST.trim() !== ''
+      ? env.PLUGIN_OVERLAY_HOST
+      : '127.0.0.1',
+  );
+  const overlayPort = parseOptionalPort('PLUGIN_OVERLAY_PORT', env.PLUGIN_OVERLAY_PORT);
+  if (controlPort !== null && overlayPort !== null && overlayPort === controlPort) {
+    throw new Error(
+      `Invalid PLUGIN_OVERLAY_PORT: port ${overlayPort} conflicts with PLUGIN_CONTROL_PORT`,
+    );
+  }
+  const rawTitle = (env.OVERLAY_MATCH_TITLE ?? '').trim();
+  const overlayMatchTitle =
+    rawTitle.slice(0, MAX_OVERLAY_MATCH_TITLE_LENGTH).trim() || DEFAULT_OVERLAY_MATCH_TITLE;
 
   return {
     gatewayHttpUrl,
@@ -175,5 +196,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     controlHost,
     controlPort,
     controlToken,
+    overlayHost,
+    overlayPort,
+    overlayMatchTitle,
   };
 }
