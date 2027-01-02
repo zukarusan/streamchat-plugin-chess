@@ -4,17 +4,23 @@ import {
   CHESSCOM_TOS_ERROR,
   ChessComAdapter,
   ChessComGameStartTimeoutError,
+  ChessComTransientParseError,
   ChessComUnsupportedError,
   FALLBACK_BROWSER_CHANNELS,
   LIVE_GAME_URL_RE,
   SELECTORS,
+  buildBoardPlacementFromPieces,
   buildLaunchOptions,
   buildStateFromSanMoves,
+  inferMoveFromPlacement,
   isMissingBrowserError,
   isMissingChannelError,
   isTransientNavigationError,
+  isTransientParseError,
+  isTransientStateError,
   mapGameOver,
   resetProfileLocks,
+  resolveStateWithBoardSync,
   launchPersistentChessComContext,
   squareToCoords,
   type ChessComLaunchOptions,
@@ -1399,5 +1405,221 @@ describe('ChessComAdapter transient navigation retry & guest modal', () => {
     expect(guestCalls).toBe(2);
     expect(liveCalls).toBe(3);
     await adapter.close();
+  });
+});
+
+function startPosPieceClasses(): string[] {
+  return [
+    'piece br square-18', 'piece bn square-28', 'piece bb square-38', 'piece bq square-48',
+    'piece bk square-58', 'piece bb square-68', 'piece bn square-78', 'piece br square-88',
+    'piece bp square-17', 'piece bp square-27', 'piece bp square-37', 'piece bp square-47',
+    'piece bp square-57', 'piece bp square-67', 'piece bp square-77', 'piece bp square-87',
+    'piece wp square-12', 'piece wp square-22', 'piece wp square-32', 'piece wp square-42',
+    'piece wp square-52', 'piece wp square-62', 'piece wp square-72', 'piece wp square-82',
+    'piece wr square-11', 'piece wn square-21', 'piece wb square-31', 'piece wq square-41',
+    'piece wk square-51', 'piece wb square-61', 'piece wn square-71', 'piece wr square-81',
+  ];
+}
+
+describe('Chess.com DOM board placement sync & transient parse survival', () => {
+  test('buildBoardPlacementFromPieces maps initial position, 1. e4 Nc6 2. Ne2, and is orientation-independent', () => {
+    expect(buildBoardPlacementFromPieces(startPosPieceClasses())).toBe(
+      'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR',
+    );
+
+    // 1. e4 (52->54), 1... Nc6 (28->36), 2. Ne2 (71->52) — class order shuffled as on flipped/live DOM
+    const after1e4Nc62Ne2 = startPosPieceClasses().map((cls) => {
+      if (cls === 'piece wp square-52') return 'piece square-54 wp';
+      if (cls === 'piece bn square-28') return 'piece square-36 bn';
+      if (cls === 'piece wn square-71') return 'piece wn square-52';
+      return cls;
+    });
+    expect(buildBoardPlacementFromPieces(after1e4Nc62Ne2)).toBe(
+      'r1bqkbnr/pppppppp/2n5/8/4P3/8/PPPPNPPP/RNBQKB1R',
+    );
+
+    // Empty or incomplete board without both kings returns undefined
+    expect(buildBoardPlacementFromPieces([])).toBeUndefined();
+    expect(buildBoardPlacementFromPieces(['piece wk square-51'])).toBeUndefined();
+  });
+
+  test('ChessComAdapter resolves real Nc6 and Ne2 from boardPlacement when sanMoves strips figurines without crashing or closing browser', async () => {
+    const startPlacement = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR';
+    const afterE4 = 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR';
+    const afterNc6 = 'r1bqkbnr/pppppppp/2n5/8/4P3/8/PPPP1PPP/RNBQKBNR';
+    const afterNe2 = 'r1bqkbnr/pppppppp/2n5/8/4P3/8/PPPPNPPP/RNBQKB1R';
+
+    const snaps: ChessComSnapshot[] = [
+      // startMatch -> initial board
+      makeSnap({ orientation: 'black', sanMoves: [], boardPlacement: startPlacement }),
+      // waitForUpdate -> white plays 1. e4
+      makeSnap({ orientation: 'black', sanMoves: ['e4'], boardPlacement: afterE4 }),
+      // submitMove pre-click snapshot
+      makeSnap({ orientation: 'black', sanMoves: ['e4'], boardPlacement: afterE4 }),
+      // submitMove confirm -> Chess.com stripped N from Nc6 so sanMoves says ['e4', 'c6'], board has Nc6!
+      makeSnap({ orientation: 'black', sanMoves: ['e4', 'c6'], boardPlacement: afterNc6 }),
+      // waitForUpdate -> white plays 2. Ne2, Chess.com stripped N so sanMoves says ['e4', 'c6', 'e2']!
+      makeSnap({ orientation: 'black', sanMoves: ['e4', 'c6', 'e2'], boardPlacement: afterNe2 }),
+    ];
+    let idx = 0;
+    let closed = false;
+
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      pollIntervalMs: 1,
+      confirmAttempts: 3,
+      launcher: async () => ({
+        page: {
+          url: () => 'https://www.chess.com/game/live/27001',
+          goto: async () => {},
+          readSnapshot: async () => snaps[Math.min(idx++, snaps.length - 1)]!,
+          boardBox: async () => ({ x: 0, y: 0, width: 800, height: 800 }),
+          clickAt: async () => {},
+          clickPromotion: async () => {},
+          clickRematch: async () => false,
+        },
+        close: async () => {
+          closed = true;
+        },
+      }),
+    });
+
+    const s0 = await adapter.startMatch('blitz');
+    expect(s0.fen.split(' ')[0]).toBe(startPlacement);
+
+    const s1 = await adapter.waitForUpdate();
+    expect(s1.moves).toEqual(['e2e4']);
+    expect(s1.turn).toBe('black');
+
+    const s2 = await adapter.submitMove('b8c6');
+    expect(s2.fen.split(' ')[0]).toBe(afterNc6);
+    expect(s2.moves).toEqual(['e2e4', 'b8c6']);
+    expect(s2.lastMoveUci).toBe('b8c6');
+    expect(s2.turn).toBe('white');
+
+    const s3 = await adapter.waitForUpdate();
+    expect(s3.fen.split(' ')[0]).toBe(afterNe2);
+    expect(s3.moves).toEqual(['e2e4', 'b8c6', 'g1e2']);
+    expect(s3.lastMoveUci).toBe('g1e2');
+    expect(s3.turn).toBe('black');
+    expect(closed).toBe(false);
+
+    await adapter.close();
+    expect(closed).toBe(true);
+  });
+
+  test('resolveStateWithBoardSync handles fresh mid-game sync & 2-ply recovery using activeTurn or move parity', () => {
+    const afterE4Nc6 = 'r1bqkbnr/pppppppp/2n5/8/4P3/8/PPPP1PPP/RNBQKBNR';
+    const twoPlyFresh = resolveStateWithBoardSync({
+      gameId: '99',
+      myColor: 'white',
+      sanMoves: ['e4', 'c6'],
+      status: 'ongoing',
+      boardPlacement: afterE4Nc6,
+      prevState: null,
+    });
+    expect(twoPlyFresh.moves).toEqual(['e2e4', 'b8c6']);
+    expect(twoPlyFresh.turn).toBe('white');
+
+    const afterNe2 = 'r1bqkbnr/pppppppp/2n5/8/4P3/8/PPPPNPPP/RNBQKB1R';
+    const midGameFallback = resolveStateWithBoardSync({
+      gameId: '99',
+      myColor: 'black',
+      sanMoves: ['e4', 'c6', 'e2'],
+      status: 'ongoing',
+      boardPlacement: afterNe2,
+      activeTurn: 'black',
+      prevState: null,
+    });
+    expect(midGameFallback.fen.split(' ')[0]).toBe(afterNe2);
+    expect(midGameFallback.turn).toBe('black');
+
+    const inferred = inferMoveFromPlacement(
+      'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1',
+      afterE4Nc6,
+    );
+    expect(inferred?.uci).toBe('b8c6');
+    expect(inferred?.turn).toBe('white');
+
+    // Regression: stale/masked prevState.turn (e.g. from !isGameLive()) must be recomputed from FEN
+    const unmasked = resolveStateWithBoardSync({
+      gameId: '99',
+      myColor: 'white',
+      sanMoves: ['e4', 'c6'], // corrupted SAN disagrees with boardPlacement
+      status: 'ongoing',
+      boardPlacement: afterE4Nc6,
+      prevState: {
+        gameId: '99',
+        fen: `${afterE4Nc6} w KQkq - 1 2`,
+        turn: 'black', // stale/masked turn while fen says white to move
+        myColor: 'white',
+        status: 'ongoing',
+        lastMoveUci: 'b8c6',
+        moves: ['e2e4', 'b8c6'],
+      },
+    });
+    expect(unmasked.turn).toBe('white');
+    expect(unmasked.moves).toEqual(['e2e4', 'b8c6']);
+  });
+
+  test('waitForUpdate and getState survive transient Invalid SAN move without boardPlacement and never close browser', async () => {
+    expect(isTransientParseError(new ChessComTransientParseError('Invalid SAN move "e2"'))).toBe(true);
+    expect(isTransientStateError(new Error('Invalid SAN move "e2" at index 2'))).toBe(true);
+    expect(isTransientStateError(new Error('Target page, context or browser has been closed'))).toBe(false);
+
+    const warns: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warns.push(args.map(String).join(' '));
+    };
+
+    let closed = false;
+    const snaps: ChessComSnapshot[] = [
+      makeSnap({ orientation: 'black', sanMoves: [] }),
+      // Transient corrupted SAN with no boardPlacement during waitForUpdate
+      makeSnap({ orientation: 'black', sanMoves: ['e4', 'c6', 'e2'] }),
+      // Next poll recovers with valid SAN
+      makeSnap({ orientation: 'black', sanMoves: ['e4'] }),
+      // Transient corrupted SAN during getState() keeps last synced state
+      makeSnap({ orientation: 'black', sanMoves: ['e4', 'c6', 'e2'] }),
+    ];
+    let idx = 0;
+
+    try {
+      const adapter = new ChessComAdapter({
+        ackTosRisk: true,
+        pollIntervalMs: 1,
+        launcher: async () => ({
+          page: {
+            url: () => 'https://www.chess.com/game/live/27002',
+            goto: async () => {},
+            readSnapshot: async () => snaps[Math.min(idx++, snaps.length - 1)]!,
+            boardBox: async () => ({ x: 0, y: 0, width: 800, height: 800 }),
+            clickAt: async () => {},
+            clickPromotion: async () => {},
+            clickRematch: async () => false,
+          },
+          close: async () => {
+            closed = true;
+          },
+        }),
+      });
+
+      await adapter.startMatch('blitz');
+      const next = await adapter.waitForUpdate();
+      expect(next.moves).toEqual(['e2e4']);
+      expect(next.turn).toBe('black');
+      expect(closed).toBe(false);
+
+      const fallbackState = await adapter.getState();
+      expect(fallbackState.moves).toEqual(['e2e4']);
+      expect(closed).toBe(false);
+      expect(warns.some((w) => w.includes('transient parse error'))).toBe(true);
+      expect(warns.some((w) => w.includes('keeping last synced state'))).toBe(true);
+
+      await adapter.close();
+    } finally {
+      console.warn = origWarn;
+    }
   });
 });

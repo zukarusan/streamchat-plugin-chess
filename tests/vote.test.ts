@@ -18,22 +18,69 @@ function msg(overrides: Partial<ChatMessage> & { text: string }): ChatMessage {
 }
 
 describe('parseMoveCommand', () => {
-  test('matches case-insensitive prefix and trims move token', () => {
+  test('default prefix accepts bare moves and optional case-insensitive !move prefix', () => {
+    expect(parseMoveCommand('e4')).toBe('e4');
+    expect(parseMoveCommand('  nc6  ')).toBe('nc6');
+    expect(parseMoveCommand('Nf3')).toBe('Nf3');
+    expect(parseMoveCommand('O-O')).toBe('O-O');
+    expect(parseMoveCommand('g1f3')).toBe('g1f3');
     expect(parseMoveCommand('!move e4')).toBe('e4');
     expect(parseMoveCommand('!MOVE Nf3')).toBe('Nf3');
     expect(parseMoveCommand('  !MoVe   e2e4  ')).toBe('e2e4');
   });
 
-  test('ignores non-commands and malformed move lines', () => {
-    expect(parseMoveCommand('e4')).toBeNull();
-    expect(parseMoveCommand('!movee4')).toBeNull();
+  test('default prefix ignores multi-word chat and malformed !move lines', () => {
+    expect(parseMoveCommand('')).toBeNull();
+    expect(parseMoveCommand('   ')).toBeNull();
+    expect(parseMoveCommand('!move')).toBeNull();
     expect(parseMoveCommand('!move   ')).toBeNull();
     expect(parseMoveCommand('!move e4 please')).toBeNull();
     expect(parseMoveCommand('hello world')).toBeNull();
   });
+
+  test('explicit non-empty prefix enforces prefix strictly', () => {
+    expect(parseMoveCommand('!move e4', '!move ')).toBe('e4');
+    expect(parseMoveCommand('!MOVE Nf3', '!move ')).toBe('Nf3');
+    expect(parseMoveCommand('e4', '!move ')).toBeNull();
+    expect(parseMoveCommand('!movee4', '!move ')).toBeNull();
+    expect(parseMoveCommand('!move   ', '!move ')).toBeNull();
+    expect(parseMoveCommand('!move e4 please', '!move ')).toBeNull();
+    expect(parseMoveCommand('!chess e4', '!chess ')).toBe('e4');
+    expect(parseMoveCommand('!move e4', '!chess ')).toBeNull();
+  });
 });
 
 describe('tallyVotes', () => {
+  test('default prefix accepts bare SAN/UCI and optional !move while ignoring normal chat', () => {
+    const afterE4Fen = 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1';
+    const res = tallyVotes(
+      [
+        msg({ username: 'u1', text: 'hello world' }),
+        msg({ username: 'u2', text: 'gg' }),
+        msg({ username: 'u3', text: 'nc6' }),
+        msg({ username: 'u4', text: '!move Nc6' }),
+        msg({ username: 'u5', text: 'g8f6' }),
+        msg({ username: 'u6', text: 'e4' }), // illegal for black
+      ],
+      afterE4Fen,
+    );
+
+    expect(res.validVotes).toBe(3);
+    expect(res.counts).toEqual({ b8c6: 2, g8f6: 1 });
+    expect(res.winner).toEqual({ uci: 'b8c6', san: 'Nc6', count: 2 });
+
+    const strict = tallyVotes(
+      [
+        msg({ username: 'u1', text: 'nc6' }),
+        msg({ username: 'u2', text: '!move g8f6' }),
+      ],
+      afterE4Fen,
+      '!move ',
+    );
+    expect(strict.validVotes).toBe(1);
+    expect(strict.winner).toEqual({ uci: 'g8f6', san: 'Nf6', count: 1 });
+  });
+
   test('accepts SAN and UCI legal moves and ignores illegal or non-command chat', () => {
     const res = tallyVotes(
       [

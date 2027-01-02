@@ -51,6 +51,13 @@ export class ChessComGameStartTimeoutError extends Error {
   }
 }
 
+export class ChessComTransientParseError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ChessComTransientParseError';
+  }
+}
+
 export const LIVE_GAME_URL_RE = /\/game(\/live)?\/\d+/i;
 
 // Last verified: timeControlDropdown & startGameButton via .chesscom-debug/elements.json; remaining entries are LIVE-CHECK.
@@ -102,6 +109,10 @@ export interface ChessComSnapshot {
   captchaFrameUrl?: string;
   orientation: Color;
   sanMoves: string[];
+  /** FEN piece-placement field read directly from live DOM `<wc-chess-board> .piece` nodes. */
+  boardPlacement?: string;
+  /** Active clock turn if detectable from `.clock-player-turn`. */
+  activeTurn?: Color;
   status: GameStatus;
   winner?: Color;
   /** Raw game-over modal text; mapped in Node by mapGameOver. */
@@ -195,6 +206,16 @@ const TRANSIENT_NAVIGATION_PATTERNS = [
 export function isTransientNavigationError(err: unknown): boolean {
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return TRANSIENT_NAVIGATION_PATTERNS.some((pattern) => msg.includes(pattern));
+}
+
+export function isTransientParseError(err: unknown): boolean {
+  if (err instanceof ChessComTransientParseError) return true;
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return msg.includes('invalid san move');
+}
+
+export function isTransientStateError(err: unknown): boolean {
+  return isTransientNavigationError(err) || isTransientParseError(err);
 }
 
 export function isMissingBrowserError(err: unknown): boolean {
@@ -345,6 +366,184 @@ export function squareToCoords(square: string, box: Rect, orientation: Color): {
   };
 }
 
+const PIECE_CLASS_RE = /(?:^|\s)([wb])([pnbrqk])(?:\s|$)/;
+const SQUARE_CLASS_RE = /(?:^|\s)square-([1-8])([1-8])(?:\s|$)/;
+const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+
+function placementOf(fen: string): string {
+  return fen.split(' ')[0] ?? '';
+}
+
+function resolveTerminalStatus(
+  chess: Chess,
+  status: GameStatus,
+  winner?: Color,
+): { status: GameStatus; winner?: Color } {
+  if (status !== 'ongoing') return { status, winner };
+  if (chess.isCheckmate()) {
+    return { status: 'checkmate', winner: chess.turn() === 'w' ? 'black' : 'white' };
+  }
+  if (chess.isDraw()) {
+    return { status: 'draw', winner };
+  }
+  return { status, winner };
+}
+
+/**
+ * Converts Chess.com `<wc-chess-board> .piece` class strings (e.g. `"piece wn square-71"`)
+ * into a standard FEN piece-placement string (first FEN field).
+ * Orientation-independent because `square-<file 1..8><rank 1..8>` uses logical coordinates.
+ */
+export function buildBoardPlacementFromPieces(pieceClasses: readonly string[]): string | undefined {
+  const grid: Array<Array<string | null>> = Array.from({ length: 8 }, () =>
+    Array<string | null>(8).fill(null),
+  );
+  let hasWhiteKing = false;
+  let hasBlackKing = false;
+
+  for (const raw of pieceClasses) {
+    const pieceMatch = PIECE_CLASS_RE.exec(raw);
+    const squareMatch = SQUARE_CLASS_RE.exec(raw);
+    if (!pieceMatch || !squareMatch) continue;
+    const color = pieceMatch[1]!;
+    const role = pieceMatch[2]!;
+    const file = Number(squareMatch[1]) - 1;
+    const rank = Number(squareMatch[2]);
+    const row = 8 - rank;
+    const fenPiece = color === 'w' ? role.toUpperCase() : role.toLowerCase();
+    grid[row]![file] = fenPiece;
+    if (fenPiece === 'K') hasWhiteKing = true;
+    else if (fenPiece === 'k') hasBlackKing = true;
+  }
+
+  if (!hasWhiteKing || !hasBlackKing) return undefined;
+
+  return grid
+    .map((rankRow) => {
+      let out = '';
+      let empty = 0;
+      for (const cell of rankRow) {
+        if (!cell) {
+          empty += 1;
+        } else {
+          if (empty > 0) {
+            out += String(empty);
+            empty = 0;
+          }
+          out += cell;
+        }
+      }
+      if (empty > 0) out += String(empty);
+      return out;
+    })
+    .join('/');
+}
+
+/**
+ * Finds a single legal move from `fromFen` whose resulting FEN piece placement
+ * equals `targetPlacement`, preserving castling, en-passant, and move counters.
+ */
+export function inferMoveFromPlacement(
+  fromFen: string,
+  targetPlacement: string,
+): { fen: string; uci: string; turn: Color } | null {
+  let chess: Chess;
+  try {
+    chess = new Chess(fromFen);
+  } catch {
+    return null;
+  }
+  for (const m of chess.moves({ verbose: true })) {
+    chess.move(m);
+    if (placementOf(chess.fen()) === targetPlacement) {
+      return {
+        fen: chess.fen(),
+        uci: `${m.from}${m.to}${m.promotion ?? ''}`,
+        turn: chess.turn() === 'w' ? 'white' : 'black',
+      };
+    }
+    chess.undo();
+  }
+  return null;
+}
+
+function inferTwoPlyFromPlacement(
+  fromFen: string,
+  targetPlacement: string,
+): { fen: string; ucis: [string, string]; turn: Color } | null {
+  let chess: Chess;
+  try {
+    chess = new Chess(fromFen);
+  } catch {
+    return null;
+  }
+  for (const m1 of chess.moves({ verbose: true })) {
+    chess.move(m1);
+    for (const m2 of chess.moves({ verbose: true })) {
+      chess.move(m2);
+      if (placementOf(chess.fen()) === targetPlacement) {
+        return {
+          fen: chess.fen(),
+          ucis: [
+            `${m1.from}${m1.to}${m1.promotion ?? ''}`,
+            `${m2.from}${m2.to}${m2.promotion ?? ''}`,
+          ],
+          turn: chess.turn() === 'w' ? 'white' : 'black',
+        };
+      }
+      chess.undo();
+    }
+    chess.undo();
+  }
+  return null;
+}
+
+function inferCastlingFromPlacement(placement: string): string {
+  const ranks = placement.split('/');
+  if (ranks.length !== 8) return '-';
+  const expand = (line: string): string[] => {
+    const out: string[] = [];
+    for (const ch of line) {
+      if (ch >= '1' && ch <= '8') {
+        for (let i = 0; i < Number(ch); i++) out.push('');
+      } else {
+        out.push(ch);
+      }
+    }
+    return out;
+  };
+  const rank8 = expand(ranks[0]!);
+  const rank1 = expand(ranks[7]!);
+  let castling = '';
+  if (rank1[4] === 'K') {
+    if (rank1[7] === 'R') castling += 'K';
+    if (rank1[0] === 'R') castling += 'Q';
+  }
+  if (rank8[4] === 'k') {
+    if (rank8[7] === 'r') castling += 'k';
+    if (rank8[0] === 'r') castling += 'q';
+  }
+  return castling || '-';
+}
+
+function buildFallbackChessFromPlacement(
+  placement: string,
+  preferredTurn: Color,
+  plyCount: number,
+): Chess | null {
+  const castling = inferCastlingFromPlacement(placement);
+  const fullmove = Math.max(1, Math.floor(plyCount / 2) + 1);
+  const turns: Array<'w' | 'b'> = preferredTurn === 'white' ? ['w', 'b'] : ['b', 'w'];
+  for (const turn of turns) {
+    try {
+      return new Chess(`${placement} ${turn} ${castling} - 0 ${fullmove}`);
+    } catch {
+      // Retry with flipped side-to-move if preferred side leaves opponent in check.
+    }
+  }
+  return null;
+}
+
 export function buildStateFromSanMoves(
   gameId: string,
   myColor: Color,
@@ -364,34 +563,169 @@ export function buildStateFromSanMoves(
       moved = null;
     }
     if (!moved) {
-      throw new Error(
+      throw new ChessComTransientParseError(
         `Invalid SAN move "${san}" at index ${i} (fen: ${chess.fen()}, sanMoves: ${JSON.stringify(sanMoves)})`,
       );
     }
     uciMoves.push(`${moved.from}${moved.to}${moved.promotion ?? ''}`);
   }
 
-  let resolvedStatus = status;
-  let resolvedWinner = winner;
-  if (resolvedStatus === 'ongoing') {
-    if (chess.isCheckmate()) {
-      resolvedStatus = 'checkmate';
-      resolvedWinner = chess.turn() === 'w' ? 'black' : 'white';
-    } else if (chess.isDraw()) {
-      resolvedStatus = 'draw';
-    }
-  }
+  const term = resolveTerminalStatus(chess, status, winner);
 
   return {
     gameId,
     fen: chess.fen(),
     turn: chess.turn() === 'w' ? 'white' : 'black',
     myColor,
-    status: resolvedStatus,
-    winner: resolvedWinner,
+    status: term.status,
+    winner: term.winner,
     lastMoveUci: uciMoves[uciMoves.length - 1],
     moves: uciMoves,
   };
+}
+
+export function resolveStateWithBoardSync(opts: {
+  gameId: string;
+  myColor: Color;
+  sanMoves: string[];
+  status: GameStatus;
+  winner?: Color;
+  boardPlacement?: string;
+  activeTurn?: Color;
+  prevState?: GameState | null;
+}): GameState {
+  const { gameId, myColor, sanMoves, status, winner, boardPlacement, activeTurn, prevState } = opts;
+  let sanState: GameState | null = null;
+  let sanErr: unknown = null;
+
+  try {
+    sanState = buildStateFromSanMoves(gameId, myColor, sanMoves, status, winner);
+  } catch (err) {
+    sanErr = err;
+  }
+
+  if (sanState && (!boardPlacement || placementOf(sanState.fen) === boardPlacement)) {
+    return sanState;
+  }
+
+  if (!boardPlacement) {
+    throw sanErr ?? new ChessComTransientParseError('Unable to build board state from SAN moves');
+  }
+
+  const sameGamePrev = prevState && prevState.gameId === gameId ? prevState : null;
+
+  if (sameGamePrev && placementOf(sameGamePrev.fen) === boardPlacement) {
+    const chess = new Chess(sameGamePrev.fen);
+    const term = resolveTerminalStatus(chess, status, winner);
+    return {
+      ...sameGamePrev,
+      turn: chess.turn() === 'w' ? 'white' : 'black',
+      myColor,
+      status: term.status,
+      winner: term.winner,
+    };
+  }
+
+  if (sameGamePrev) {
+    const onePly = inferMoveFromPlacement(sameGamePrev.fen, boardPlacement);
+    if (onePly) {
+      const chess = new Chess(onePly.fen);
+      const term = resolveTerminalStatus(chess, status, winner);
+      return {
+        gameId,
+        fen: onePly.fen,
+        turn: onePly.turn,
+        myColor,
+        status: term.status,
+        winner: term.winner,
+        lastMoveUci: onePly.uci,
+        moves: [...sameGamePrev.moves, onePly.uci],
+      };
+    }
+
+    const twoPly = inferTwoPlyFromPlacement(sameGamePrev.fen, boardPlacement);
+    if (twoPly) {
+      const chess = new Chess(twoPly.fen);
+      const term = resolveTerminalStatus(chess, status, winner);
+      return {
+        gameId,
+        fen: twoPly.fen,
+        turn: twoPly.turn,
+        myColor,
+        status: term.status,
+        winner: term.winner,
+        lastMoveUci: twoPly.ucis[1],
+        moves: [...sameGamePrev.moves, ...twoPly.ucis],
+      };
+    }
+  }
+
+  if (boardPlacement === placementOf(START_FEN)) {
+    return {
+      gameId,
+      fen: START_FEN,
+      turn: 'white',
+      myColor,
+      status,
+      winner,
+      lastMoveUci: undefined,
+      moves: [],
+    };
+  }
+
+  const fromStart1 = inferMoveFromPlacement(START_FEN, boardPlacement);
+  if (fromStart1) {
+    const chess = new Chess(fromStart1.fen);
+    const term = resolveTerminalStatus(chess, status, winner);
+    return {
+      gameId,
+      fen: fromStart1.fen,
+      turn: fromStart1.turn,
+      myColor,
+      status: term.status,
+      winner: term.winner,
+      lastMoveUci: fromStart1.uci,
+      moves: [fromStart1.uci],
+    };
+  }
+
+  const fromStart2 = inferTwoPlyFromPlacement(START_FEN, boardPlacement);
+  if (fromStart2) {
+    const chess = new Chess(fromStart2.fen);
+    const term = resolveTerminalStatus(chess, status, winner);
+    return {
+      gameId,
+      fen: fromStart2.fen,
+      turn: fromStart2.turn,
+      myColor,
+      status: term.status,
+      winner: term.winner,
+      lastMoveUci: fromStart2.ucis[1],
+      moves: [...fromStart2.ucis],
+    };
+  }
+
+  const preferredTurn: Color = activeTurn ?? (sanMoves.length % 2 === 0 ? 'white' : 'black');
+  const fallbackChess = buildFallbackChessFromPlacement(
+    boardPlacement,
+    preferredTurn,
+    sanMoves.length,
+  );
+  if (fallbackChess) {
+    const term = resolveTerminalStatus(fallbackChess, status, winner);
+    return {
+      gameId,
+      fen: fallbackChess.fen(),
+      turn: fallbackChess.turn() === 'w' ? 'white' : 'black',
+      myColor,
+      status: term.status,
+      winner: term.winner,
+      lastMoveUci: undefined,
+      moves: [],
+    };
+  }
+
+  throw sanErr ?? new ChessComTransientParseError(`Invalid DOM board placement "${boardPlacement}"`);
 }
 
 function extractGameId(url: string): string {
@@ -552,19 +886,74 @@ async function defaultPlaywrightLauncher(
       const dom = await pwPage.evaluate((sel) => {
         const bodyText = document.body?.innerText ?? '';
         const board = document.querySelector(sel.board);
-        const orientation = board?.classList.contains(sel.flipped) ? 'black' : 'white';
+        const orientation: 'white' | 'black' = board?.classList.contains(sel.flipped) ? 'black' : 'white';
         const primaryNodes = Array.from(document.querySelectorAll(sel.moveNodes));
         const nodes =
           primaryNodes.length > 0
             ? primaryNodes
             : Array.from(document.querySelectorAll(sel.moveNodesFallback));
+        const classFigurines: Array<[RegExp, string]> = [
+          [/\bknight(?:-(?:white|black))?\b/i, 'N'],
+          [/\bbishop(?:-(?:white|black))?\b/i, 'B'],
+          [/\brook(?:-(?:white|black))?\b/i, 'R'],
+          [/\bqueen(?:-(?:white|black))?\b/i, 'Q'],
+          [/\bking(?:-(?:white|black))?\b/i, 'K'],
+        ];
+        const extractSan = (root: Element): string => {
+          const parts: string[] = [];
+          const walk = (node: Node) => {
+            if (node.nodeType === 3) {
+              if (node.nodeValue) parts.push(node.nodeValue);
+              return;
+            }
+            if (node.nodeType !== 1) return;
+            const elem = node as Element;
+            const fig = elem.getAttribute('data-figurine')?.trim().toUpperCase();
+            if (fig && /^[NBRQK]$/.test(fig)) {
+              const inner = (elem.textContent ?? '').trim();
+              parts.push(fig);
+              if (!inner || inner.toUpperCase() === fig || !/[a-h1-8x=+#o0]/i.test(inner)) {
+                return;
+              }
+            } else if (elem.childElementCount === 0 && !(elem.textContent ?? '').trim()) {
+              const cls = elem.getAttribute('class') ?? '';
+              for (const [re, letter] of classFigurines) {
+                if (re.test(cls)) {
+                  parts.push(letter);
+                  return;
+                }
+              }
+            }
+            for (const child of Array.from(elem.childNodes)) {
+              walk(child);
+            }
+          };
+          walk(root);
+          return parts.join('').trim().replace(/^\d+\.+\s*/, '').replace(/\s+/g, '');
+        };
         const sanMoves = nodes
-          .map((el) => (el.textContent ?? '').trim())
+          .map((el) => extractSan(el))
           .filter((t) => t.length > 0 && !/^\d+\.+$/.test(t));
+        const pieceClasses = board
+          ? Array.from(board.querySelectorAll('.piece'), (el) => el.getAttribute('class') ?? '')
+          : [];
+        let activeTurn: 'white' | 'black' | undefined;
+        const activeClock = document.querySelector('.clock-player-turn');
+        if (activeClock) {
+          const cls = activeClock.getAttribute('class') ?? '';
+          if (/\bclock-white\b/i.test(cls)) activeTurn = 'white';
+          else if (/\bclock-black\b/i.test(cls)) activeTurn = 'black';
+          else if (activeClock.closest('.clock-bottom, .board-layout-bottom, [class*="bottom"]')) {
+            activeTurn = orientation;
+          } else if (activeClock.closest('.clock-top, .board-layout-top, [class*="top"]')) {
+            activeTurn = orientation === 'white' ? 'black' : 'white';
+          }
+        }
         const gameOver = document.querySelector(sel.gameOver);
         const gameOverText = gameOver ? (gameOver.textContent ?? '') : undefined;
-        return { bodyText, orientation, sanMoves, gameOverText } as const;
+        return { bodyText, orientation, sanMoves, pieceClasses, activeTurn, gameOverText } as const;
       }, { board: SELECTORS.board, flipped: SELECTORS.flipped, moveNodes: SELECTORS.moveNodes, moveNodesFallback: SELECTORS.moveNodesFallback, gameOver: SELECTORS.gameOver });
+      const boardPlacement = buildBoardPlacementFromPieces(dom.pieceClasses);
       return {
         url,
         bodyText: dom.bodyText,
@@ -572,6 +961,8 @@ async function defaultPlaywrightLauncher(
         captchaFrameUrl,
         orientation: dom.orientation,
         sanMoves: dom.sanMoves,
+        boardPlacement,
+        activeTurn: dom.activeTurn,
         status: 'ongoing',
         gameOverText: dom.gameOverText,
       };
@@ -804,13 +1195,16 @@ export class ChessComAdapter implements BoardAdapter {
       this.lastSanKey = sanKey;
       console.log(`[chess] moves (${snap.sanMoves.length}): ${sanKey}`);
     }
-    const next = buildStateFromSanMoves(
-      extractGameId(snap.url),
-      snap.orientation,
-      snap.sanMoves,
-      over.status,
-      over.winner,
-    );
+    const next = resolveStateWithBoardSync({
+      gameId: extractGameId(snap.url),
+      myColor: snap.orientation,
+      sanMoves: snap.sanMoves,
+      status: over.status,
+      winner: over.winner,
+      boardPlacement: snap.boardPlacement,
+      activeTurn: snap.activeTurn,
+      prevState: this.state,
+    });
     if (checkLive && page.isGameLive && next.status === 'ongoing' && !(await page.isGameLive())) {
       next.turn = next.myColor === 'white' ? 'black' : 'white';
     }
@@ -855,7 +1249,11 @@ export class ChessComAdapter implements BoardAdapter {
           return next;
         }
       } catch (err) {
-        if (!isTransientNavigationError(err)) {
+        if (isTransientParseError(err)) {
+          console.warn(
+            `[chess] transient parse error while waiting for game: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        } else if (!isTransientNavigationError(err)) {
           throw err;
         }
       }
@@ -920,7 +1318,18 @@ export class ChessComAdapter implements BoardAdapter {
           }
         }
       }
-      const first = await this.readVerifiedState(page, false);
+      let first: GameState | null = null;
+      try {
+        first = await this.readVerifiedState(page, false);
+      } catch (err) {
+        if (page.isGameLive && isTransientStateError(err)) {
+          console.warn(
+            `[chess] transient state error before matchmaking: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        } else {
+          throw err;
+        }
+      }
       if (page.selectTimeControl && !(await page.selectTimeControl(_timeControl))) {
         const diag = await this.tryDumpDiagnostics(page);
         throw new ChessComUnsupportedError(
@@ -930,7 +1339,7 @@ export class ChessComAdapter implements BoardAdapter {
       if (page.isGameLive) {
         return await this.waitForGameLive(page, signal, false, guestClicked, onPhase);
       }
-      return first;
+      return first!;
     } catch (err) {
       await this.close();
       throw err;
@@ -954,7 +1363,17 @@ export class ChessComAdapter implements BoardAdapter {
     if (!this.ctx) {
       throw new Error('Chess.com browser session is not started');
     }
-    return this.readVerifiedState(this.ctx.page);
+    try {
+      return await this.readVerifiedState(this.ctx.page);
+    } catch (err) {
+      if (isTransientStateError(err) && this.state) {
+        console.warn(
+          `[chess] transient state error in getState (keeping last synced state): ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return this.state;
+      }
+      throw err;
+    }
   }
 
   async waitForUpdate(signal?: AbortSignal): Promise<GameState> {
@@ -965,6 +1384,7 @@ export class ChessComAdapter implements BoardAdapter {
       throw new Error('Chess.com browser session is not started');
     }
     const prevCount = this.state.moves.length;
+    const prevPlacement = placementOf(this.state.fen);
     const prevStatus = this.state.status;
     const prevTurn = this.state.turn;
 
@@ -973,13 +1393,18 @@ export class ChessComAdapter implements BoardAdapter {
         const next = await this.readVerifiedState(this.ctx.page);
         if (
           next.moves.length !== prevCount ||
+          placementOf(next.fen) !== prevPlacement ||
           next.status !== prevStatus ||
           next.turn !== prevTurn
         ) {
           return next;
         }
       } catch (err) {
-        if (!isTransientNavigationError(err)) {
+        if (isTransientParseError(err)) {
+          console.warn(
+            `[chess] transient parse error while polling board: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        } else if (!isTransientNavigationError(err)) {
           throw err;
         }
       }
@@ -1030,11 +1455,26 @@ export class ChessComAdapter implements BoardAdapter {
     }
 
     const prevCount = this.state.moves.length;
+    const prevPlacement = placementOf(this.state.fen);
     const confirm = async (): Promise<GameState | null> => {
       for (let attempt = 0; attempt < this.confirmAttempts; attempt++) {
-        const next = await this.readVerifiedState(page, false);
-        if (next.moves.length > prevCount || next.status !== 'ongoing') {
-          return next;
+        try {
+          const next = await this.readVerifiedState(page, false);
+          if (
+            next.moves.length > prevCount ||
+            placementOf(next.fen) !== prevPlacement ||
+            next.status !== 'ongoing'
+          ) {
+            return next;
+          }
+        } catch (err) {
+          if (isTransientParseError(err)) {
+            console.warn(
+              `[chess] transient parse error while confirming move "${uci}": ${err instanceof Error ? err.message : String(err)}`,
+            );
+          } else if (!isTransientNavigationError(err)) {
+            throw err;
+          }
         }
         if (attempt + 1 < this.confirmAttempts) {
           await sleep(this.pollIntervalMs, signal);
@@ -1073,8 +1513,18 @@ export class ChessComAdapter implements BoardAdapter {
     }
     onPhase?.('matchmaking');
     for (let attempt = 0; attempt < this.confirmAttempts; attempt++) {
-      const next = await this.readVerifiedState(page);
-      if (next.status === 'ongoing' && next.moves.length === 0) return next;
+      try {
+        const next = await this.readVerifiedState(page);
+        if (next.status === 'ongoing' && next.moves.length === 0) return next;
+      } catch (err) {
+        if (isTransientParseError(err)) {
+          console.warn(
+            `[chess] transient parse error during rematch: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        } else if (!isTransientNavigationError(err)) {
+          throw err;
+        }
+      }
       await sleep(this.pollIntervalMs, signal);
     }
     return null;

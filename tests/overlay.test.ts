@@ -60,6 +60,7 @@ describe('overlay static safety & asset checks', () => {
       expect(htmlRes.headers.get('cache-control')).toBe('no-store');
       const html = await htmlRes.text();
       expect(html).toContain('id="chess-board"');
+      expect(html).toContain('Type a move (e.g. e4, Nf3)');
       expect(html).toContain('/overlay.css');
       expect(html).toContain('/overlay.js');
       expect(html).not.toMatch(/<script[^>]*>[\s\S]*\S[\s\S]*<\/script>/i);
@@ -79,6 +80,7 @@ describe('overlay static safety & asset checks', () => {
       expect(js).toContain("params.get('board') === '0'");
       expect(js).toContain('parseFenGrid');
       expect(js).toContain('renderBoard');
+      expect(js).toContain('Type a move (e.g. e4, Nf3)');
       expect(js).toContain("new EventSource('/overlay/events')");
       expect(js).not.toMatch(/\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b|\bdocument\.write\b/);
 
@@ -243,6 +245,7 @@ describe('overlay SSE lifecycle stream, bounds, and secret isolation', () => {
 
       const initialSnap = JSON.parse(received[0]!.data) as Record<string, unknown>;
       expect(initialSnap.matchTitle).toBe('Friday Blitz Showdown');
+      expect(initialSnap.votePrefix).toBe('');
       expect(initialSnap.timeControl).toBe('blitz');
       expect(initialSnap.boardAdapter).toBe('chesscom');
       expect(initialSnap.phase).toBe('idle');

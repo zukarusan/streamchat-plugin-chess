@@ -13,7 +13,7 @@ export interface TallyResult {
   validVotes: number;
 }
 
-export function parseMoveCommand(text: string, prefix = '!move '): string | null {
+export function parseMoveCommand(text: string, prefix = ''): string | null {
   const start = text.trimStart();
   if (prefix.length > 0) {
     if (start.length < prefix.length) return null;
@@ -22,9 +22,16 @@ export function parseMoveCommand(text: string, prefix = '!move '): string | null
     if (!token || /\s/.test(token)) return null;
     return token;
   }
-  const token = start.trim();
-  if (!token || /\s/.test(token)) return null;
-  return token;
+  const trimmed = start.trim();
+  if (!trimmed) return null;
+  const optionalMove = /^!move(?:\s+(.*))?$/i.exec(trimmed);
+  if (optionalMove) {
+    const token = optionalMove[1]?.trim() ?? '';
+    if (!token || /\s/.test(token)) return null;
+    return token;
+  }
+  if (/\s/.test(trimmed)) return null;
+  return trimmed;
 }
 
 const UCI_RE = /^[a-h][1-8][a-h][1-8][qrbn]?$/i;
@@ -53,7 +60,7 @@ export class VoteTracker {
   private readonly latestByVoter = new Map<string, VoterEntry>();
   private nextOrder = 0;
 
-  constructor(fen: string, prefix = '!move ') {
+  constructor(fen: string, prefix = '') {
     this.prefix = prefix;
     const chess = new Chess(fen);
     const legal = chess.moves({ verbose: true });
@@ -163,7 +170,7 @@ export class VoteTracker {
  * and tallies chat votes against the given FEN.
  * Ties break by the earliest surviving vote (timestamp, then arrival order).
  */
-export function tallyVotes(messages: ChatMessage[], fen: string, prefix = '!move '): TallyResult {
+export function tallyVotes(messages: ChatMessage[], fen: string, prefix = ''): TallyResult {
   const tracker = new VoteTracker(fen, prefix);
   for (const msg of messages) {
     if (msg) tracker.add(msg);

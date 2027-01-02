@@ -7,7 +7,8 @@ describe('loadConfig', () => {
     expect(cfg.gatewayHttpUrl).toBe('http://127.0.0.1:18080');
     expect(cfg.voteMinSeconds).toBe(3);
     expect(cfg.voteMaxSeconds).toBe(10);
-    expect(cfg.votePrefix).toBe('!move ');
+    expect(cfg.votePrefix).toBe('');
+    expect(loadConfig({ VOTE_PREFIX: '!move ' }).votePrefix).toBe('!move ');
     expect(cfg.timeControl).toBe('blitz');
     expect(cfg.boardAdapter).toBe('lichess');
     expect(cfg.rematch).toBe(false);

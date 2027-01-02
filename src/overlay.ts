@@ -77,7 +77,7 @@ export class OverlayHub {
     this.now = opts.now ?? Date.now;
     this.snapshot = {
       matchTitle: opts.matchTitle,
-      votePrefix: opts.votePrefix !== undefined ? opts.votePrefix : '!move ',
+      votePrefix: opts.votePrefix !== undefined ? opts.votePrefix : '',
       timeControl: opts.timeControl,
       boardAdapter: opts.boardAdapter,
       phase: 'idle',
@@ -391,7 +391,7 @@ export const OVERLAY_HTML = `<!doctype html>
       </div>
       <div id="countdown-row" class="countdown-row is-hidden">
         <div class="countdown-head">
-          <span id="countdown-label" class="countdown-label">Vote now! Type !move &lt;SAN/UCI&gt;</span>
+          <span id="countdown-label" class="countdown-label">Type a move (e.g. e4, Nf3)</span>
           <span id="countdown-timer" class="countdown-timer">0.0s</span>
         </div>
         <progress id="countdown-progress" class="countdown-progress" max="100" value="0"></progress>
@@ -875,7 +875,7 @@ export const OVERLAY_JS = `(function () {
 
   var state = {
     matchTitle: 'Community Chess',
-    votePrefix: '!move ',
+    votePrefix: '',
     timeControl: 'blitz',
     boardAdapter: 'lichess',
     phase: 'idle',
@@ -992,10 +992,10 @@ export const OVERLAY_JS = `(function () {
   function renderCountdown() {
     if (!countdownRowEl || !countdownTimerEl || !countdownProgressEl) return;
     if (countdownLabelEl) {
-      var trimmedPrefix = typeof state.votePrefix === 'string' ? state.votePrefix.trim() : '!move';
+      var trimmedPrefix = typeof state.votePrefix === 'string' ? state.votePrefix.trim() : '';
       countdownLabelEl.textContent = trimmedPrefix
         ? 'Vote now! Type ' + trimmedPrefix + ' <SAN/UCI>'
-        : 'Vote now! Type <SAN/UCI>';
+        : 'Type a move (e.g. e4, Nf3)';
     }
     if (state.phase !== 'voting' || !state.voteEndsAtMs || !state.voteDurationSeconds) {
       countdownRowEl.classList.add('is-hidden');
