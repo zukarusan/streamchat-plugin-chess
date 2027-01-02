@@ -9,6 +9,8 @@ export interface Config {
   chatChannels: string[];
   voteMinSeconds: number;
   voteMaxSeconds: number;
+  voteMinSecondsExplicit: boolean;
+  voteMaxSecondsExplicit: boolean;
   votePrefix: string;
   timeControl: TimeControl;
   boardAdapter: BoardAdapterKind;
@@ -37,6 +39,10 @@ const MAX_OVERLAY_MATCH_TITLE_LENGTH = 80;
 const DEFAULT_OVERLAY_MATCH_TITLE = 'Community Chess';
 
 const TIME_CONTROLS = new Set<TimeControl>(['bullet', 'blitz', 'rapid']);
+
+export function defaultVoteWindowBounds(timeControl: TimeControl): { min: number; max: number } {
+  return timeControl === 'rapid' ? { min: 10, max: 60 } : { min: 3, max: 10 };
+}
 const ADAPTERS = new Set<BoardAdapterKind>(['lichess', 'chesscom']);
 const CONTROL_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 
@@ -115,17 +121,22 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     'GATEWAY_HTTP_URL',
     env.GATEWAY_HTTP_URL || 'http://127.0.0.1:18080',
   );
-  const voteMinSeconds = parsePositiveInt('VOTE_MIN_SECONDS', env.VOTE_MIN_SECONDS, 3);
-  const voteMaxSeconds = parsePositiveInt('VOTE_MAX_SECONDS', env.VOTE_MAX_SECONDS, 10);
+  const timeControlRaw = (env.MATCH_TIME_CONTROL || 'blitz').trim().toLowerCase() as TimeControl;
+  if (!TIME_CONTROLS.has(timeControlRaw)) {
+    throw new Error(`Invalid MATCH_TIME_CONTROL: "${timeControlRaw}" (expected bullet, blitz, or rapid)`);
+  }
+
+  const defaultBounds = defaultVoteWindowBounds(timeControlRaw);
+  const voteMinSecondsExplicit =
+    env.VOTE_MIN_SECONDS !== undefined && env.VOTE_MIN_SECONDS.trim() !== '';
+  const voteMaxSecondsExplicit =
+    env.VOTE_MAX_SECONDS !== undefined && env.VOTE_MAX_SECONDS.trim() !== '';
+  const voteMinSeconds = parsePositiveInt('VOTE_MIN_SECONDS', env.VOTE_MIN_SECONDS, defaultBounds.min);
+  const voteMaxSeconds = parsePositiveInt('VOTE_MAX_SECONDS', env.VOTE_MAX_SECONDS, defaultBounds.max);
   if (voteMinSeconds > voteMaxSeconds) {
     throw new Error(
       `Invalid vote window bounds: VOTE_MIN_SECONDS (${voteMinSeconds}) > VOTE_MAX_SECONDS (${voteMaxSeconds})`,
     );
-  }
-
-  const timeControlRaw = (env.MATCH_TIME_CONTROL || 'blitz').trim().toLowerCase() as TimeControl;
-  if (!TIME_CONTROLS.has(timeControlRaw)) {
-    throw new Error(`Invalid MATCH_TIME_CONTROL: "${timeControlRaw}" (expected bullet, blitz, or rapid)`);
   }
 
   const boardAdapterRaw = parseBoardAdapter(env.BOARD_ADAPTER || 'lichess');
@@ -191,6 +202,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     chatChannels: parseCsv(env.CHAT_CHANNELS),
     voteMinSeconds,
     voteMaxSeconds,
+    voteMinSecondsExplicit,
+    voteMaxSecondsExplicit,
     votePrefix: env.VOTE_PREFIX !== undefined ? env.VOTE_PREFIX : '',
     timeControl: timeControlRaw,
     boardAdapter: boardAdapterRaw,

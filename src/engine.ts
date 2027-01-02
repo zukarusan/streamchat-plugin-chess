@@ -1,5 +1,6 @@
 import { Chess } from 'chess.js';
 import type { BoardAdapter, GameState, TimeControl } from './adapters/types.ts';
+import { defaultVoteWindowBounds } from './config.ts';
 import type { ChatMessage, GatewayClient, GatewayFilter, RecordWindowOptions } from './gateway.ts';
 import {
   TimeControlVoteTracker,
@@ -22,6 +23,8 @@ export type MatchPhase =
 export interface EngineConfig {
   voteMinSeconds: number;
   voteMaxSeconds: number;
+  voteMinSecondsExplicit?: boolean;
+  voteMaxSecondsExplicit?: boolean;
   votePrefix: string;
   timeControl: TimeControl;
   chatPlatforms: string[];
@@ -60,13 +63,31 @@ export function randomWindowSeconds(min: number, max: number, rng: () => number 
   return min + Math.floor(rng() * span);
 }
 
-/** Extension hook for time-control-aware voting window bounds (#29). */
+export type VoteWindowConfig = Pick<
+  EngineConfig,
+  'voteMinSeconds' | 'voteMaxSeconds' | 'voteMinSecondsExplicit' | 'voteMaxSecondsExplicit'
+>;
+
 export function voteWindowBounds(
-  _tc: TimeControl,
-  minSeconds: number,
-  maxSeconds: number,
+  config: VoteWindowConfig,
+  activeTimeControl: TimeControl,
 ): { min: number; max: number } {
-  return { min: minSeconds, max: maxSeconds };
+  const defaults = defaultVoteWindowBounds(activeTimeControl);
+  const minPinned = config.voteMinSecondsExplicit !== false;
+  const maxPinned = config.voteMaxSecondsExplicit !== false;
+
+  let min = minPinned ? config.voteMinSeconds : defaults.min;
+  let max = maxPinned ? config.voteMaxSeconds : defaults.max;
+
+  if (minPinned && !maxPinned) {
+    max = Math.max(min, max);
+  } else if (!minPinned && maxPinned) {
+    min = Math.min(min, max);
+  } else if (min > max) {
+    throw new Error(`Invalid vote window bounds: voteMinSeconds (${min}) > voteMaxSeconds (${max})`);
+  }
+
+  return { min, max };
 }
 
 function resolveMoveSan(
@@ -145,11 +166,7 @@ export class MatchEngine {
   }
 
   private voteWindowBounds(): { min: number; max: number } {
-    return voteWindowBounds(
-      this.activeTimeControl,
-      this.config.voteMinSeconds,
-      this.config.voteMaxSeconds,
-    );
+    return voteWindowBounds(this.config, this.activeTimeControl);
   }
 
   private setPhase(phase: MatchPhase, state?: GameState): void {

@@ -660,7 +660,17 @@ describe('MatchEngine', () => {
   });
 
   test('runs new_game_voting after game_over, passes winning timeControl to startNewGame, and falls back to active timeControl on empty vote', async () => {
-    expect(voteWindowBounds('rapid', 3, 10)).toEqual({ min: 3, max: 10 });
+    expect(
+      voteWindowBounds(
+        {
+          voteMinSeconds: 3,
+          voteMaxSeconds: 10,
+          voteMinSecondsExplicit: false,
+          voteMaxSecondsExplicit: false,
+        },
+        'rapid',
+      ),
+    ).toEqual({ min: 10, max: 60 });
 
     const startedTcs: TimeControl[] = [];
     const events: EngineEvent[] = [];
@@ -733,5 +743,201 @@ describe('MatchEngine', () => {
     ]);
     expect(events.filter((e) => e.type === 'new_game_vote_popup').length).toBe(3);
     expect(events.some((e) => e.type === 'phase' && e.phase === 'new_game_voting')).toBe(true);
+  });
+
+  test('voteWindowBounds switches dynamically when unpinned and respects explicit overrides across new_game_voting', async () => {
+    // Omitted flags (undefined) preserve direct EngineConfig bounds for backward compatibility
+    expect(voteWindowBounds({ voteMinSeconds: 3, voteMaxSeconds: 10 }, 'rapid')).toEqual({
+      min: 3,
+      max: 10,
+    });
+    expect(voteWindowBounds({ voteMinSeconds: 4, voteMaxSeconds: 9 }, 'rapid')).toEqual({
+      min: 4,
+      max: 9,
+    });
+
+    expect(
+      voteWindowBounds(
+        {
+          voteMinSeconds: 3,
+          voteMaxSeconds: 10,
+          voteMinSecondsExplicit: false,
+          voteMaxSecondsExplicit: false,
+        },
+        'rapid',
+      ),
+    ).toEqual({ min: 10, max: 60 });
+    expect(
+      voteWindowBounds(
+        {
+          voteMinSeconds: 10,
+          voteMaxSeconds: 60,
+          voteMinSecondsExplicit: false,
+          voteMaxSecondsExplicit: false,
+        },
+        'blitz',
+      ),
+    ).toEqual({ min: 3, max: 10 });
+    expect(
+      voteWindowBounds(
+        {
+          voteMinSeconds: 10,
+          voteMaxSeconds: 60,
+          voteMinSecondsExplicit: false,
+          voteMaxSecondsExplicit: false,
+        },
+        'bullet',
+      ),
+    ).toEqual({ min: 3, max: 10 });
+
+    // Single-side pin clamps the unpinned bound cleanly when switching modes
+    expect(
+      voteWindowBounds(
+        {
+          voteMinSeconds: 25,
+          voteMaxSeconds: 60,
+          voteMinSecondsExplicit: true,
+          voteMaxSecondsExplicit: false,
+        },
+        'blitz',
+      ),
+    ).toEqual({ min: 25, max: 25 });
+    expect(
+      voteWindowBounds(
+        {
+          voteMinSeconds: 3,
+          voteMaxSeconds: 5,
+          voteMinSecondsExplicit: false,
+          voteMaxSecondsExplicit: true,
+        },
+        'rapid',
+      ),
+    ).toEqual({ min: 5, max: 5 });
+    expect(
+      voteWindowBounds(
+        {
+          voteMinSeconds: 15,
+          voteMaxSeconds: 20,
+          voteMinSecondsExplicit: true,
+          voteMaxSecondsExplicit: true,
+        },
+        'rapid',
+      ),
+    ).toEqual({ min: 15, max: 20 });
+
+    // Unpinned MatchEngine transitions: blitz (max 10) -> rapid (max 60) -> blitz (max 10)
+    const unpinnedDurations: number[] = [];
+    let unpinnedGame = 0;
+    const unpinnedAdapter: BoardAdapter = {
+      name: 'bounds-unpinned',
+      startMatch: async () => {
+        unpinnedGame = 1;
+        return stateFrom('u1', [], 'white'); // white turn in blitz
+      },
+      getState: async () => stateFrom(`u${unpinnedGame}`, [], 'white'),
+      waitForUpdate: async () => stateFrom(`u${unpinnedGame}`, [], 'white'),
+      submitMove: async (uci) => stateFrom(`u${unpinnedGame}`, [uci], 'white', 'checkmate'),
+      rematch: async () => null,
+      startNewGame: async () => {
+        unpinnedGame += 1;
+        if (unpinnedGame <= 3) return stateFrom(`u${unpinnedGame}`, [], 'white');
+        return null;
+      },
+      previewUrl: () => `https://example.test/u${unpinnedGame}`,
+      close: async () => {},
+    };
+
+    let unpinnedWin = 0;
+    const unpinnedEngine = new MatchEngine({
+      adapter: unpinnedAdapter,
+      gateway: {
+        recordWindow: async (dur) => {
+          unpinnedDurations.push(dur);
+          unpinnedWin += 1;
+          if (unpinnedWin === 1) {
+            return [{ id: '1', platform: 'twitch', channel: 'c', username: 'a', text: 'e4', event: 'chat', timestamp: '2026-12-30T00:00:01Z' }];
+          }
+          if (unpinnedWin === 2) {
+            return [{ id: '2', platform: 'twitch', channel: 'c', username: 'a', text: 'rapid', event: 'chat', timestamp: '2026-12-30T00:00:02Z' }];
+          }
+          if (unpinnedWin === 3) {
+            return [{ id: '3', platform: 'twitch', channel: 'c', username: 'a', text: 'd4', event: 'chat', timestamp: '2026-12-30T00:00:03Z' }];
+          }
+          if (unpinnedWin === 4) {
+            return [{ id: '4', platform: 'twitch', channel: 'c', username: 'a', text: 'blitz', event: 'chat', timestamp: '2026-12-30T00:00:04Z' }];
+          }
+          return [{ id: '5', platform: 'twitch', channel: 'c', username: 'a', text: 'c4', event: 'chat', timestamp: '2026-12-30T00:00:05Z' }];
+        },
+      },
+      config: {
+        voteMinSeconds: 3,
+        voteMaxSeconds: 10,
+        voteMinSecondsExplicit: false,
+        voteMaxSecondsExplicit: false,
+        votePrefix: '',
+        timeControl: 'blitz',
+        chatPlatforms: [],
+        chatChannels: [],
+        rematch: false,
+        newGameVote: true,
+      },
+      rng: () => 0.9999,
+    });
+    await unpinnedEngine.run();
+    // 1: move vote in blitz (10), 2: new-game vote while still blitz (10),
+    // 3: move vote in rapid (60), 4: new-game vote while rapid (60),
+    // 5: move vote in blitz (10), 6: new-game vote while blitz (10)
+    expect(unpinnedDurations).toEqual([10, 10, 60, 60, 10, 10]);
+
+    // Pinned MatchEngine keeps explicit bounds across blitz -> rapid
+    const pinnedDurations: number[] = [];
+    let pinnedGame = 0;
+    const pinnedAdapter: BoardAdapter = {
+      name: 'bounds-pinned',
+      startMatch: async () => {
+        pinnedGame = 1;
+        return stateFrom('p1', [], 'white');
+      },
+      getState: async () => stateFrom(`p${pinnedGame}`, [], 'white'),
+      waitForUpdate: async () => stateFrom(`p${pinnedGame}`, [], 'white'),
+      submitMove: async (uci) => stateFrom(`p${pinnedGame}`, [uci], 'white', 'checkmate'),
+      rematch: async () => null,
+      startNewGame: async () => {
+        pinnedGame += 1;
+        return pinnedGame === 2 ? stateFrom('p2', [], 'white') : null;
+      },
+      previewUrl: () => `https://example.test/p${pinnedGame}`,
+      close: async () => {},
+    };
+
+    let pinnedWin = 0;
+    const pinnedEngine = new MatchEngine({
+      adapter: pinnedAdapter,
+      gateway: {
+        recordWindow: async (dur) => {
+          pinnedDurations.push(dur);
+          pinnedWin += 1;
+          if (pinnedWin === 2) {
+            return [{ id: '2', platform: 'twitch', channel: 'c', username: 'a', text: 'rapid', event: 'chat', timestamp: '2026-12-30T00:00:02Z' }];
+          }
+          return [{ id: '1', platform: 'twitch', channel: 'c', username: 'a', text: 'e4', event: 'chat', timestamp: '2026-12-30T00:00:01Z' }];
+        },
+      },
+      config: {
+        voteMinSeconds: 4,
+        voteMaxSeconds: 7,
+        voteMinSecondsExplicit: true,
+        voteMaxSecondsExplicit: true,
+        votePrefix: '',
+        timeControl: 'blitz',
+        chatPlatforms: [],
+        chatChannels: [],
+        rematch: false,
+        newGameVote: true,
+      },
+      rng: () => 0.9999,
+    });
+    await pinnedEngine.run();
+    expect(pinnedDurations).toEqual([7, 7, 7, 7]);
   });
 });
