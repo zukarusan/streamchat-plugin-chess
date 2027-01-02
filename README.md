@@ -41,7 +41,7 @@ No real chat needed: run `bun run fake:gateway` in one terminal (listens on `GAT
 - Legal moves only: validated locally via `chess.js` against the live FEN (SAN and UCI accepted).
 - Deduplication: `(platform, user_id || username.toLowerCase())` per vote window, **latest valid vote wins**.
 - Tie-break: **earliest** surviving vote (timestamp, then arrival order).
-- Window duration: uniform random integer in `[VOTE_MIN_SECONDS, VOTE_MAX_SECONDS]` (default `3`â€“`10` seconds).
+- Window duration: uniform random integer in `[VOTE_MIN_SECONDS, VOTE_MAX_SECONDS]` (defaults to `10`–`60` seconds for `rapid`, `3`–`10` seconds for `bullet`/`blitz`).
 - Empty window (0 valid legal votes): retries with a new random window.
 - Match time control default: `blitz` (`bullet`, `blitz`, `rapid`).
 
@@ -54,8 +54,8 @@ See [`.env.example`](.env.example). Never commit secrets (`LICHESS_TOKEN`) or br
 | `GATEWAY_HTTP_URL` | `http://127.0.0.1:18080` | `streamchat-gateway` HTTP base URL |
 | `CHAT_PLATFORMS` | _(all)_ | Comma-separated filter (e.g. `twitch,youtube,kick`) |
 | `CHAT_CHANNELS` | _(all)_ | Comma-separated channel filter |
-| `VOTE_MIN_SECONDS` | `3` | Inclusive minimum window seconds |
-| `VOTE_MAX_SECONDS` | `10` | Inclusive maximum window seconds |
+| `VOTE_MIN_SECONDS` | `3` (`bullet`/`blitz`), `10` (`rapid`) | Inclusive minimum window seconds (tracks active `MATCH_TIME_CONTROL` when omitted) |
+| `VOTE_MAX_SECONDS` | `10` (`bullet`/`blitz`), `60` (`rapid`) | Inclusive maximum window seconds (tracks active `MATCH_TIME_CONTROL` when omitted) |
 | `VOTE_PREFIX` | _(empty)_ | Default empty accepts bare moves + optional `!move `; set non-empty (e.g. `!move `) to require a prefix |
 | `MATCH_TIME_CONTROL` | `blitz` | `bullet`, `blitz`, or `rapid` |
 | `BOARD_ADAPTER` | `lichess` | `lichess` or `chesscom` |
