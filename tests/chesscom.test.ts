@@ -12,6 +12,7 @@ import {
   buildBoardPlacementFromPieces,
   buildLaunchOptions,
   buildStateFromSanMoves,
+  detectChessComGameOver,
   inferMoveFromPlacement,
   isMissingBrowserError,
   isMissingChannelError,
@@ -1621,5 +1622,240 @@ describe('Chess.com DOM board placement sync & transient parse survival', () => 
     } finally {
       console.warn = origWarn;
     }
+  });
+});
+
+describe('Chess.com robust game-over detection & startNewGame', () => {
+  test('detectChessComGameOver covers modal, result markers, timeout clocks, and in-game buttons while excluding pre-game lobby', () => {
+    const liveUrl = 'https://www.chess.com/game/live/987654';
+    const lobbyUrl = 'https://www.chess.com/play/online';
+
+    // 1. Explicit modal/header text
+    expect(
+      detectChessComGameOver({ url: liveUrl, gameOverText: 'White won by checkmate' }),
+    ).toEqual({ status: 'checkmate', winner: 'white' });
+
+    // 2. Result strings (scores & banners)
+    expect(detectChessComGameOver({ url: liveUrl, resultTexts: ['1-0'] })).toEqual({
+      status: 'resign',
+      winner: 'white',
+    });
+    expect(detectChessComGameOver({ url: liveUrl, resultTexts: ['0-1'] })).toEqual({
+      status: 'resign',
+      winner: 'black',
+    });
+    expect(detectChessComGameOver({ url: liveUrl, resultTexts: ['½-½'] })).toEqual({
+      status: 'draw',
+    });
+    expect(detectChessComGameOver({ url: liveUrl, resultTexts: ['1/2-1/2'] })).toEqual({
+      status: 'draw',
+    });
+    expect(
+      detectChessComGameOver({ url: liveUrl, resultTexts: ['Black won by resignation'] }),
+    ).toEqual({ status: 'resign', winner: 'black' });
+    expect(
+      detectChessComGameOver({ url: liveUrl, resultTexts: ['Draw by stalemate'] }),
+    ).toEqual({ status: 'draw' });
+    expect(
+      detectChessComGameOver({ url: liveUrl, resultTexts: ['Game aborted'] }),
+    ).toEqual({ status: 'aborted' });
+    // Pre-game lobby resultTexts must never trigger game-over
+    expect(
+      detectChessComGameOver({ url: lobbyUrl, resultTexts: ['1-0', 'Game aborted'] }),
+    ).toBeNull();
+
+    // 3. Active-game timeout clocks with winner inference
+    expect(
+      detectChessComGameOver({
+        url: liveUrl,
+        orientation: 'white',
+        sanMoves: ['e4', 'e5'],
+        topClockText: '0:00',
+        bottomClockText: '2:15',
+      }),
+    ).toEqual({ status: 'timeout', winner: 'white' });
+    expect(
+      detectChessComGameOver({
+        url: liveUrl,
+        orientation: 'white',
+        sanMoves: ['e4', 'e5'],
+        topClockText: '1:45',
+        bottomClockText: '0:00.0',
+      }),
+    ).toEqual({ status: 'timeout', winner: 'black' });
+    expect(
+      detectChessComGameOver({
+        url: liveUrl,
+        orientation: 'black',
+        sanMoves: ['e4'],
+        topClockText: '00:00',
+        bottomClockText: '4:00',
+      }),
+    ).toEqual({ status: 'timeout', winner: 'black' });
+    // Unhydrated initial load clocks (both 0:00 with zero moves) must not false-trigger timeout
+    expect(
+      detectChessComGameOver({
+        url: liveUrl,
+        orientation: 'white',
+        sanMoves: [],
+        topClockText: '0:00',
+        bottomClockText: '0:00',
+      }),
+    ).toBeNull();
+    // Pre-game lobby clocks must never trigger timeout
+    expect(
+      detectChessComGameOver({
+        url: lobbyUrl,
+        orientation: 'white',
+        topClockText: '0:00',
+        bottomClockText: '5:00',
+      }),
+    ).toBeNull();
+
+    // 4. In-game New Game / Rematch buttons: triggers on live game URL when no active in-game actions, NEVER on /play/online lobby
+    expect(
+      detectChessComGameOver({
+        url: liveUrl,
+        hasPostGameButtons: true,
+        hasInGameActions: false,
+      }),
+    ).toEqual({ status: 'aborted' });
+    expect(
+      detectChessComGameOver({
+        url: liveUrl,
+        hasPostGameButtons: true,
+        hasInGameActions: true,
+      }),
+    ).toBeNull();
+    expect(
+      detectChessComGameOver({
+        url: lobbyUrl,
+        hasPostGameButtons: true,
+      }),
+    ).toBeNull();
+    expect(
+      detectChessComGameOver({
+        url: `${lobbyUrl}?mode=blitz`,
+        hasPostGameButtons: true,
+        sanMoves: ['e4'],
+      }),
+    ).toBeNull();
+  });
+
+  test('ChessComAdapter.getState detects game over from post-game buttons and clock timeout', async () => {
+    const snaps: ChessComSnapshot[] = [
+      makeSnap({ url: 'https://www.chess.com/game/live/3001', orientation: 'white', sanMoves: [] }),
+      makeSnap({
+        url: 'https://www.chess.com/game/live/3001',
+        orientation: 'white',
+        sanMoves: ['e4'],
+        topClockText: '0:00.0',
+        bottomClockText: '3:12',
+      }),
+      makeSnap({
+        url: 'https://www.chess.com/game/live/3001',
+        orientation: 'white',
+        sanMoves: ['e4'],
+        hasPostGameButtons: true,
+      }),
+    ];
+    let idx = 0;
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      pollIntervalMs: 1,
+      launcher: async () => ({
+        page: {
+          url: () => 'https://www.chess.com/game/live/3001',
+          goto: async () => {},
+          readSnapshot: async () => snaps[Math.min(idx++, snaps.length - 1)]!,
+          boardBox: async () => ({ x: 0, y: 0, width: 800, height: 800 }),
+          clickAt: async () => {},
+          clickPromotion: async () => {},
+          clickRematch: async () => false,
+        },
+        close: async () => {},
+      }),
+    });
+
+    await adapter.startMatch('blitz');
+    const timeoutState = await adapter.getState();
+    expect(timeoutState.status).toBe('timeout');
+    expect(timeoutState.winner).toBe('white');
+
+    const buttonState = await adapter.getState();
+    expect(buttonState.status).toBe('aborted');
+    await adapter.close();
+  });
+
+  test('ChessComAdapter.startNewGame reuses headed browser, navigates /play/online, selects time control, and waits for fresh game', async () => {
+    let launchCalls = 0;
+    const gotos: string[] = [];
+    const selectedTcs: string[] = [];
+    let currentUrl = 'https://www.chess.com/play/online';
+    let readCount = 0;
+
+    const adapter = new ChessComAdapter({
+      ackTosRisk: true,
+      pollIntervalMs: 1,
+      launcher: async () => {
+        launchCalls += 1;
+        return {
+          page: {
+            url: () => currentUrl,
+            goto: async (u) => {
+              gotos.push(u);
+              currentUrl = u;
+            },
+            selectTimeControl: async (tc) => {
+              selectedTcs.push(tc);
+              if (selectedTcs.length === 1) {
+                currentUrl = 'https://www.chess.com/game/live/4001';
+              }
+              return true;
+            },
+            isGameLive: async () => LIVE_GAME_URL_RE.test(currentUrl),
+            readSnapshot: async () => {
+              readCount += 1;
+              // During startNewGame: first read briefly sees old 4001, next read sees fresh 4002 where White already played 1. e4 (playing Black)
+              if (selectedTcs.length === 2) {
+                currentUrl =
+                  readCount === 3
+                    ? 'https://www.chess.com/game/live/4001'
+                    : 'https://www.chess.com/game/live/4002';
+              }
+              return makeSnap({
+                url: currentUrl,
+                orientation: currentUrl.endsWith('/4002') ? 'black' : 'white',
+                sanMoves: currentUrl.endsWith('/4002') ? ['e4'] : [],
+              });
+            },
+            boardBox: async () => ({ x: 0, y: 0, width: 800, height: 800 }),
+            clickAt: async () => {},
+            clickPromotion: async () => {},
+            clickRematch: async () => false,
+          },
+          close: async () => {},
+        };
+      },
+    });
+
+    const first = await adapter.startMatch('blitz');
+    expect(first.gameId).toBe('4001');
+    expect(launchCalls).toBe(1);
+
+    const phases: string[] = [];
+    const second = await adapter.startNewGame('rapid', undefined, (p) => phases.push(p));
+    expect(launchCalls).toBe(1); // Reused existing headed browser!
+    expect(selectedTcs).toEqual(['blitz', 'rapid']);
+    expect(gotos).toEqual([
+      'https://www.chess.com/play/online',
+      'https://www.chess.com/play/online',
+    ]);
+    expect(phases).toEqual(['matchmaking']);
+    expect(second?.gameId).toBe('4002');
+    expect(second?.status).toBe('ongoing');
+    expect(second?.myColor).toBe('black');
+    expect(second?.moves).toEqual(['e2e4']);
+    await adapter.close();
   });
 });

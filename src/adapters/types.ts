@@ -29,6 +29,11 @@ export interface BoardAdapter {
     signal?: AbortSignal,
     onPhase?: (phase: AdapterPhase) => void,
   ): Promise<GameState | null>;
+  startNewGame?(
+    timeControl: TimeControl,
+    signal?: AbortSignal,
+    onPhase?: (phase: AdapterPhase) => void,
+  ): Promise<GameState | null>;
   isLive?(): Promise<boolean>;
   previewUrl(): string;
   close(): Promise<void>;

@@ -1,7 +1,12 @@
 import { describe, expect, test } from 'bun:test';
 import { Chess } from 'chess.js';
 import type { BoardAdapter, GameState, TimeControl } from '../src/adapters/types.ts';
-import { MatchEngine, randomWindowSeconds, type EngineEvent } from '../src/engine.ts';
+import {
+  MatchEngine,
+  randomWindowSeconds,
+  voteWindowBounds,
+  type EngineEvent,
+} from '../src/engine.ts';
 import type { ChatMessage, RecordWindowOptions } from '../src/gateway.ts';
 
 function stateFrom(gameId: string, moves: string[], myColor: 'white' | 'black', status: GameState['status'] = 'ongoing'): GameState {
@@ -398,5 +403,335 @@ describe('MatchEngine', () => {
         { uci: 'e2e4', san: 'e4', count: 1 },
       ],
     });
+  });
+
+  test('emits opponent_move with resolved SAN for opening move as Black and after waiting_turn', async () => {
+    const events: EngineEvent[] = [];
+    const adapter = new MockAdapter([
+      stateFrom('g-opp', ['e2e4'], 'black'), // White opened 1. e4 before our first turn
+      stateFrom('g-opp', ['e2e4', 'e7e5'], 'black'), // After our 1... e5
+      stateFrom('g-opp', ['e2e4', 'e7e5', 'g1f3'], 'black', 'resign'), // Opponent plays 2. Nf3 then resigns
+    ]);
+
+    const engine = new MatchEngine({
+      adapter,
+      gateway: {
+        recordWindow: async () => [
+          {
+            id: 'm1',
+            platform: 'twitch',
+            channel: 'c',
+            username: 'alice',
+            text: 'e5',
+            event: 'chat',
+            timestamp: '2026-12-30T00:00:01Z',
+          },
+        ],
+      },
+      config: {
+        voteMinSeconds: 3,
+        voteMaxSeconds: 3,
+        votePrefix: '',
+        timeControl: 'blitz',
+        chatPlatforms: [],
+        chatChannels: [],
+        rematch: false,
+      },
+      onEvent: (ev) => events.push(ev),
+    });
+
+    await engine.run();
+    const oppMoves = events.filter((e) => e.type === 'opponent_move');
+    expect(oppMoves.map((e) => e.move)).toEqual([
+      { uci: 'e2e4', san: 'e4' },
+      { uci: 'g1f3', san: 'Nf3' },
+    ]);
+    // Opponent move after waiting_turn must emit before game_over
+    const secondOppIdx = events.findIndex(
+      (e) => e.type === 'opponent_move' && e.move.san === 'Nf3',
+    );
+    const gameOverIdx = events.findIndex((e) => e.type === 'game_over');
+    expect(secondOppIdx).toBeGreaterThan(-1);
+    expect(secondOppIdx).toBeLessThan(gameOverIdx);
+  });
+
+  test('exits cleanly to game_over (aborted) when !isLive() persists across empty windows with stale ongoing state', async () => {
+    let recordCalls = 0;
+    let isLiveCalls = 0;
+    const events: EngineEvent[] = [];
+
+    // Pattern A: pre-window isLive() flips true, post-empty isLive() returns false across 2 consecutive empty windows
+    const flappingAdapter: BoardAdapter = {
+      name: 'stall-2-empty',
+      startMatch: async () => stateFrom('g-stall', [], 'white'),
+      isLive: async () => {
+        isLiveCalls += 1;
+        // Call 1 (pre window 1): true; Call 2 (post empty 1): false; Call 3 (pre window 2): true; Call 4 (post empty 2): false
+        return isLiveCalls === 1 || isLiveCalls === 3;
+      },
+      getState: async () => stateFrom('g-stall', [], 'white', 'ongoing'),
+      waitForUpdate: async () => {
+        throw new Error('waitForUpdate must not hang on stalled board');
+      },
+      submitMove: async () => {
+        throw new Error('submitMove must not be called');
+      },
+      rematch: async () => null,
+      previewUrl: () => 'https://example.test/g-stall',
+      close: async () => {},
+    };
+
+    const engine = new MatchEngine({
+      adapter: flappingAdapter,
+      gateway: {
+        recordWindow: async () => {
+          recordCalls += 1;
+          return [];
+        },
+      },
+      config: {
+        voteMinSeconds: 3,
+        voteMaxSeconds: 3,
+        votePrefix: '',
+        timeControl: 'blitz',
+        chatPlatforms: [],
+        chatChannels: [],
+        rematch: false,
+      },
+      onEvent: (ev) => events.push(ev),
+    });
+
+    const finalPhase = await engine.run();
+    expect(finalPhase).toBe('game_over');
+    expect(recordCalls).toBe(2);
+    expect(events.filter((e) => e.type === 'empty_window').length).toBe(2);
+    expect(events.some((e) => e.type === 'game_over' && e.state.status === 'aborted')).toBe(true);
+
+    // Pattern B: permanently !isLive() after first empty_window exits immediately without wasting another recordWindow
+    let permRecords = 0;
+    let permLiveCalls = 0;
+    const permAdapter: BoardAdapter = {
+      name: 'stall-perm',
+      startMatch: async () => stateFrom('g-stall2', [], 'white'),
+      isLive: async () => {
+        permLiveCalls += 1;
+        return permLiveCalls === 1;
+      },
+      getState: async () => stateFrom('g-stall2', [], 'white', 'ongoing'),
+      waitForUpdate: async () => {
+        throw new Error('waitForUpdate must not hang');
+      },
+      submitMove: async () => {
+        throw new Error('submitMove must not be called');
+      },
+      rematch: async () => null,
+      previewUrl: () => 'https://example.test/g-stall2',
+      close: async () => {},
+    };
+    const permEngine = new MatchEngine({
+      adapter: permAdapter,
+      gateway: {
+        recordWindow: async () => {
+          permRecords += 1;
+          return [];
+        },
+      },
+      config: {
+        voteMinSeconds: 3,
+        voteMaxSeconds: 3,
+        votePrefix: '',
+        timeControl: 'blitz',
+        chatPlatforms: [],
+        chatChannels: [],
+        rematch: false,
+      },
+    });
+    expect(await permEngine.run()).toBe('game_over');
+    expect(permRecords).toBe(1);
+
+    // Pattern C: ChessComAdapter-like turn masking when !isLive() (must not deadlock in waitForUpdate)
+    let maskedLive = true;
+    let maskedRecords = 0;
+    const maskedEvents: EngineEvent[] = [];
+    const maskedAdapter: BoardAdapter = {
+      name: 'stall-masked-turn',
+      startMatch: async () => stateFrom('g-masked', [], 'white'),
+      isLive: async () => maskedLive,
+      getState: async () => {
+        const base = stateFrom('g-masked', [], 'white', 'ongoing');
+        if (!maskedLive) {
+          // Mirrors ChessComAdapter.readVerifiedState masking turn to opponent when !isGameLive()
+          return { ...base, turn: 'black' };
+        }
+        return base;
+      },
+      waitForUpdate: async () => {
+        throw new Error('waitForUpdate must not be called when !isLive() masked turn on empty_window');
+      },
+      submitMove: async () => {
+        throw new Error('submitMove must not be called');
+      },
+      rematch: async () => null,
+      previewUrl: () => 'https://example.test/g-masked',
+      close: async () => {},
+    };
+
+    const maskedEngine = new MatchEngine({
+      adapter: maskedAdapter,
+      gateway: {
+        recordWindow: async () => {
+          maskedRecords += 1;
+          maskedLive = false; // Game silently ended mid-window
+          return [];
+        },
+      },
+      config: {
+        voteMinSeconds: 3,
+        voteMaxSeconds: 3,
+        votePrefix: '',
+        timeControl: 'blitz',
+        chatPlatforms: [],
+        chatChannels: [],
+        rematch: false,
+      },
+      onEvent: (ev) => maskedEvents.push(ev),
+    });
+    expect(await maskedEngine.run()).toBe('game_over');
+    expect(maskedRecords).toBe(1);
+    expect(maskedEvents.some((e) => e.type === 'game_over' && e.state.status === 'aborted')).toBe(
+      true,
+    );
+
+    // Pattern D: transient !isLive() with turn masking recovers cleanly on next tick without waitForUpdate
+    let recLiveStep = 0;
+    let recRecords = 0;
+    const recAdapter: BoardAdapter = {
+      name: 'recover-masked-turn',
+      startMatch: async () => stateFrom('g-rec', [], 'white'),
+      isLive: async () => {
+        recLiveStep += 1;
+        // 1: pre-window1 true, 2: post-empty1 false (transient glitch), 3: recovery check true
+        return recLiveStep !== 2;
+      },
+      getState: async () => {
+        const base = stateFrom('g-rec', [], 'white', 'ongoing');
+        // After empty_window #1 while recLiveStep===1 (before post-empty isLive), mask turn as if !isLive
+        return recLiveStep === 1 ? { ...base, turn: 'black' } : base;
+      },
+      waitForUpdate: async () => {
+        throw new Error('waitForUpdate must not be called when board recovers live');
+      },
+      submitMove: async (uci) => stateFrom('g-rec', [uci], 'white', 'checkmate'),
+      rematch: async () => null,
+      previewUrl: () => 'https://example.test/g-rec',
+      close: async () => {},
+    };
+    const recEngine = new MatchEngine({
+      adapter: recAdapter,
+      gateway: {
+        recordWindow: async () => {
+          recRecords += 1;
+          if (recRecords === 1) return [];
+          return [
+            {
+              id: 'm1',
+              platform: 'twitch',
+              channel: 'c',
+              username: 'alice',
+              text: 'e4',
+              event: 'chat',
+              timestamp: '2026-12-30T00:00:01Z',
+            },
+          ];
+        },
+      },
+      config: {
+        voteMinSeconds: 3,
+        voteMaxSeconds: 3,
+        votePrefix: '',
+        timeControl: 'blitz',
+        chatPlatforms: [],
+        chatChannels: [],
+        rematch: false,
+      },
+    });
+    expect(await recEngine.run()).toBe('game_over');
+    expect(recRecords).toBe(2);
+  });
+
+  test('runs new_game_voting after game_over, passes winning timeControl to startNewGame, and falls back to active timeControl on empty vote', async () => {
+    expect(voteWindowBounds('rapid', 3, 10)).toEqual({ min: 3, max: 10 });
+
+    const startedTcs: TimeControl[] = [];
+    const events: EngineEvent[] = [];
+    let gameNum = 0;
+
+    const adapter: BoardAdapter = {
+      name: 'new-game-mock',
+      startMatch: async (tc) => {
+        startedTcs.push(tc);
+        gameNum = 1;
+        return stateFrom('g1', ['e2e4'], 'white', 'checkmate');
+      },
+      getState: async () => stateFrom(`g${gameNum}`, [], 'white', 'checkmate'),
+      waitForUpdate: async () => stateFrom(`g${gameNum}`, [], 'white', 'checkmate'),
+      submitMove: async () => stateFrom(`g${gameNum}`, [], 'white', 'checkmate'),
+      rematch: async () => null,
+      startNewGame: async (tc, _sig, onPhase) => {
+        startedTcs.push(tc);
+        onPhase?.('matchmaking');
+        gameNum += 1;
+        if (gameNum === 2) {
+          return stateFrom('g2', ['e2e4'], 'white', 'draw');
+        }
+        return null; // Exit after second new-game vote
+      },
+      previewUrl: () => `https://example.test/g${gameNum}`,
+      close: async () => {},
+    };
+
+    let winIdx = 0;
+    const engine = new MatchEngine({
+      adapter,
+      gateway: {
+        recordWindow: async (_dur, _filter, _sig, opts?: RecordWindowOptions) => {
+          winIdx += 1;
+          if (winIdx === 1) {
+            const msgs: ChatMessage[] = [
+              { id: '1', platform: 'twitch', channel: 'c', username: 'alice', text: 'rapid', event: 'chat', timestamp: '2026-12-30T00:00:01Z' },
+              { id: '2', platform: 'youtube', channel: 'c', username: 'bob', text: '!game rapid', event: 'chat', timestamp: '2026-12-30T00:00:02Z' },
+              { id: '3', platform: 'kick', channel: 'c', username: 'carol', text: 'bullet', event: 'chat', timestamp: '2026-12-30T00:00:03Z' },
+            ];
+            for (const m of msgs) opts?.onChatMessage?.(m);
+            return msgs;
+          }
+          // Second new-game vote window is empty -> must fall back to activeTimeControl ('rapid')
+          return [];
+        },
+      },
+      config: {
+        voteMinSeconds: 3,
+        voteMaxSeconds: 3,
+        votePrefix: '',
+        timeControl: 'blitz',
+        chatPlatforms: [],
+        chatChannels: [],
+        rematch: false,
+        newGameVote: true,
+      },
+      onEvent: (ev) => events.push(ev),
+    });
+
+    const finalPhase = await engine.run();
+    expect(finalPhase).toBe('game_over');
+    expect(startedTcs).toEqual(['blitz', 'rapid', 'rapid']);
+
+    const selected = events.filter((e) => e.type === 'new_game_selected');
+    expect(selected).toEqual([
+      { type: 'new_game_selected', timeControl: 'rapid', votes: 2, fallback: false },
+      { type: 'new_game_selected', timeControl: 'rapid', votes: 0, fallback: true },
+    ]);
+    expect(events.filter((e) => e.type === 'new_game_vote_popup').length).toBe(3);
+    expect(events.some((e) => e.type === 'phase' && e.phase === 'new_game_voting')).toBe(true);
   });
 });

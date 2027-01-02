@@ -16,6 +16,7 @@ export interface Config {
   lichessApiUrl: string;
   lichessOpponent: string;
   rematch: boolean;
+  newGameVote: boolean;
   chesscomAckTosRisk: boolean;
   chesscomUserDataDir: string;
   chesscomBaseUrl: string;
@@ -29,6 +30,7 @@ export interface Config {
   overlayHost: string;
   overlayPort: number | null;
   overlayMatchTitle: string;
+  overlayTtsEnabled: boolean;
 }
 
 const MAX_OVERLAY_MATCH_TITLE_LENGTH = 80;
@@ -86,6 +88,14 @@ function parsePositiveInt(name: string, raw: string | undefined, fallback: numbe
   return n;
 }
 
+function parseBooleanEnv(name: string, raw: string | undefined, fallback: boolean): boolean {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1') return true;
+  if (normalized === 'false' || normalized === '0') return false;
+  throw new Error(`Invalid ${name}: expected true, false, 1, or 0, got "${raw}"`);
+}
+
 function normalizeHttpUrl(name: string, raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
   let parsed: URL;
@@ -127,6 +137,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 
   const rematchRaw = (env.LICHESS_REMATCH || '').trim().toLowerCase();
   const rematch = rematchRaw === 'true' || rematchRaw === '1';
+  const newGameVote = parseBooleanEnv('NEW_GAME_VOTE', env.NEW_GAME_VOTE, false);
 
   const ackRaw = (env.CHESSCOM_ACK_TOS_RISK || '').trim().toLowerCase();
   const chesscomAckTosRisk = ackRaw === 'true' || ackRaw === '1';
@@ -171,6 +182,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const rawTitle = (env.OVERLAY_MATCH_TITLE ?? '').trim();
   const overlayMatchTitle =
     rawTitle.slice(0, MAX_OVERLAY_MATCH_TITLE_LENGTH).trim() || DEFAULT_OVERLAY_MATCH_TITLE;
+  const overlayTtsEnabled = parseBooleanEnv('OVERLAY_TTS_ENABLED', env.OVERLAY_TTS_ENABLED, true);
 
   return {
     gatewayHttpUrl,
@@ -186,6 +198,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     lichessApiUrl,
     lichessOpponent: (env.LICHESS_OPPONENT || '').trim(),
     rematch,
+    newGameVote,
     chesscomAckTosRisk,
     chesscomUserDataDir,
     chesscomBaseUrl,
@@ -199,5 +212,6 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     overlayHost,
     overlayPort,
     overlayMatchTitle,
+    overlayTtsEnabled,
   };
 }

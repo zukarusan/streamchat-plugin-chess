@@ -12,6 +12,7 @@ describe('loadConfig', () => {
     expect(cfg.timeControl).toBe('blitz');
     expect(cfg.boardAdapter).toBe('lichess');
     expect(cfg.rematch).toBe(false);
+    expect(cfg.newGameVote).toBe(false);
     expect(cfg.chesscomAckTosRisk).toBe(false);
     expect(cfg.chesscomUserDataDir).toBe('.chesscom-profile');
     expect(cfg.chesscomBaseUrl).toBe('https://www.chess.com');
@@ -22,6 +23,7 @@ describe('loadConfig', () => {
     expect(cfg.overlayHost).toBe('127.0.0.1');
     expect(cfg.overlayPort).toBeNull();
     expect(cfg.overlayMatchTitle).toBe('Community Chess');
+    expect(cfg.overlayTtsEnabled).toBe(true);
   });
 
   test('parses chesscom browser configuration and rejects mutually exclusive options', () => {
@@ -89,5 +91,21 @@ describe('loadConfig', () => {
         PLUGIN_OVERLAY_PORT: '18082',
       }),
     ).toThrow(/conflicts with PLUGIN_CONTROL_PORT/);
+  });
+
+  test('parses OVERLAY_TTS_ENABLED and NEW_GAME_VOTE strictly', () => {
+    expect(loadConfig({ OVERLAY_TTS_ENABLED: '' }).overlayTtsEnabled).toBe(true);
+    expect(loadConfig({ OVERLAY_TTS_ENABLED: '  true ' }).overlayTtsEnabled).toBe(true);
+    expect(loadConfig({ OVERLAY_TTS_ENABLED: '1' }).overlayTtsEnabled).toBe(true);
+    expect(loadConfig({ OVERLAY_TTS_ENABLED: 'FALSE' }).overlayTtsEnabled).toBe(false);
+    expect(loadConfig({ OVERLAY_TTS_ENABLED: '0' }).overlayTtsEnabled).toBe(false);
+    expect(() => loadConfig({ OVERLAY_TTS_ENABLED: 'yes' })).toThrow(/OVERLAY_TTS_ENABLED/);
+
+    expect(loadConfig({ NEW_GAME_VOTE: '' }).newGameVote).toBe(false);
+    expect(loadConfig({ NEW_GAME_VOTE: 'true' }).newGameVote).toBe(true);
+    expect(loadConfig({ NEW_GAME_VOTE: ' 1 ' }).newGameVote).toBe(true);
+    expect(loadConfig({ NEW_GAME_VOTE: 'false' }).newGameVote).toBe(false);
+    expect(loadConfig({ NEW_GAME_VOTE: '0' }).newGameVote).toBe(false);
+    expect(() => loadConfig({ NEW_GAME_VOTE: 'maybe' })).toThrow(/NEW_GAME_VOTE/);
   });
 });

@@ -1,6 +1,6 @@
 {
   "name": "streamchat-plugin-chess",
-  "version": "0.1.0-beta.3",
+  "version": "0.1.0-beta.4",
   "description": "Community chess voting plugin consuming streamchat-gateway",
   "private": true,
   "type": "module",

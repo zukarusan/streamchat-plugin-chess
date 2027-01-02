@@ -63,6 +63,7 @@ See [`.env.example`](.env.example). Never commit secrets (`LICHESS_TOKEN`) or br
 | `LICHESS_API_URL` | `https://lichess.org` | Override for self-hosted/test server |
 | `LICHESS_OPPONENT` | _(empty)_ | Username to challenge; empty accepts incoming standard challenges |
 | `LICHESS_REMATCH` | `false` | Set `true` to re-challenge the opponent after game over |
+| `NEW_GAME_VOTE` | `false` | Opt-in: after `game_over`, open a chat vote (`bullet`, `blitz`, `rapid`, or `!game <mode>`) for the next match |
 | `CHESSCOM_ACK_TOS_RISK` | `false` | Must be `true` to enable Chess.com Playwright adapter |
 | `CHESSCOM_USER_DATA_DIR` | `.chesscom-profile` | Persistent Chromium profile directory (gitignored) |
 | `CHESSCOM_BASE_URL` | `https://www.chess.com` | Chess.com base URL |
@@ -76,13 +77,15 @@ See [`.env.example`](.env.example). Never commit secrets (`LICHESS_TOKEN`) or br
 | `PLUGIN_OVERLAY_HOST` | `127.0.0.1` | Loopback bind host for read-only OBS overlay (`127.0.0.1`, `localhost`, or `::1` only) |
 | `PLUGIN_OVERLAY_PORT` | _(disabled)_ | Opt-in read-only OBS overlay HTTP port (e.g. `18082`; must differ from `PLUGIN_CONTROL_PORT`) |
 | `OVERLAY_MATCH_TITLE` | `Community Chess` | Display title in the overlay top banner (trimmed, max 80 chars) |
+| `OVERLAY_TTS_ENABLED` | `true` | Browser-native Web Speech API voice announcements (`false`/`0` disables; overridable via `?tts=0` / `?tts=1`) |
 
 ## OBS Single-Source Overlay
 
 Set `PLUGIN_OVERLAY_PORT=18082` (and optionally `OVERLAY_MATCH_TITLE`) to serve a read-only, loopback-bound OBS Browser Source overlay:
 
 - Add **one** OBS Browser Source pointing to `http://127.0.0.1:18082/overlay` (e.g. `1080×700`, transparent background).
-- Displays the full match lifecycle banner (`idle`, `starting`, `matchmaking`, `waiting_turn`, `voting`, `submitting`, `game_over`, `rematch`), time control, voting countdown bar, live rendered 8×8 FEN chessboard (oriented to the plugin's color with last-move highlighting), live viewer vote pop-ups, running move tally, empty-window retry notice, and game-over/rematch announcements.
+- Displays the full match lifecycle banner (`idle`, `starting`, `matchmaking`, `waiting_turn`, `voting`, `submitting`, `game_over`, `new_game_voting`, `rematch`), time control, voting countdown bar, live rendered 8×8 FEN chessboard (oriented to the plugin's color with last-move highlighting), live viewer vote pop-ups, running move/new-game tally, empty-window retry notice, and game-over/rematch announcements.
+- Speaks concise, non-overlapping voice announcements via browser `window.speechSynthesis` (turn open, throttled empty-window nudges, every chat & opponent move in spoken chess notation, game over, and new-game time-control voting). Controlled by `OVERLAY_TTS_ENABLED` (default `true`) and overridable per browser source via `?tts=0` or `?tts=1`.
 - Append `?board=0` (`http://127.0.0.1:18082/overlay?board=0`) if you already capture the board separately and only want the transparent top banner + side vote pop-ups/tally.
 - Runs as a separate read-only loopback server (`GET`/`HEAD` only, strict `Host`/`Origin`/`Sec-Fetch-Site` guards, strict CSP without `'unsafe-inline'`, safe `textContent`-only DOM updates, zero secrets exposed, and zero Playwright DOM injection into Chess.com).
 

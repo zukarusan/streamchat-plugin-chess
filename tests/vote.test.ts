@@ -1,6 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 import type { ChatMessage } from '../src/gateway.ts';
-import { parseMoveCommand, tallyVotes } from '../src/vote.ts';
+import {
+  TimeControlVoteTracker,
+  parseMoveCommand,
+  parseTimeControlCommand,
+  tallyVotes,
+} from '../src/vote.ts';
 
 const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
@@ -201,5 +206,69 @@ describe('tallyVotes', () => {
     );
 
     expect(res).toEqual({ winner: null, counts: {}, validVotes: 0 });
+  });
+});
+
+describe('parseTimeControlCommand & TimeControlVoteTracker', () => {
+  test('parses bare bullet/blitz/rapid and optional !game prefix case-insensitively', () => {
+    expect(parseTimeControlCommand('bullet')).toBe('bullet');
+    expect(parseTimeControlCommand('  BLITZ  ')).toBe('blitz');
+    expect(parseTimeControlCommand('Rapid')).toBe('rapid');
+    expect(parseTimeControlCommand('!game bullet')).toBe('bullet');
+    expect(parseTimeControlCommand('!GAME   Rapid ')).toBe('rapid');
+    expect(parseTimeControlCommand('')).toBeNull();
+    expect(parseTimeControlCommand('!game')).toBeNull();
+    expect(parseTimeControlCommand('!game classical')).toBeNull();
+    expect(parseTimeControlCommand('!game blitz please')).toBeNull();
+    expect(parseTimeControlCommand('bullet blitz')).toBeNull();
+    expect(parseTimeControlCommand('e4')).toBeNull();
+  });
+
+  test('deduplicates latest-wins per voter and breaks ties by earliest surviving vote', () => {
+    const tracker = new TimeControlVoteTracker();
+    expect(tracker.add(msg({ username: 'spam', text: 'hello' }))).toBeNull();
+    expect(
+      tracker.add(
+        msg({
+          platform: 'twitch',
+          user_id: 'u1',
+          username: 'Alice',
+          text: 'bullet',
+          timestamp: '2026-12-30T00:00:01Z',
+        }),
+      ),
+    ).toBe('bullet');
+    // Alice switches her vote to rapid -> latest wins
+    expect(
+      tracker.add(
+        msg({
+          platform: 'twitch',
+          user_id: 'u1',
+          username: 'Alice',
+          text: '!game rapid',
+          timestamp: '2026-12-30T00:00:03Z',
+        }),
+      ),
+    ).toBe('rapid');
+    // Bob votes blitz earlier than Alice's surviving rapid vote -> blitz wins tie
+    expect(
+      tracker.add(
+        msg({
+          platform: 'youtube',
+          username: 'Bob',
+          text: 'BLITZ',
+          timestamp: '2026-12-30T00:00:02Z',
+        }),
+      ),
+    ).toBe('blitz');
+
+    const res = tracker.tally();
+    expect(res.validVotes).toBe(2);
+    expect(res.counts).toEqual({ blitz: 1, rapid: 1 });
+    expect(res.winner).toEqual({ timeControl: 'blitz', count: 1 });
+    expect(res.entries).toEqual([
+      { timeControl: 'blitz', count: 1 },
+      { timeControl: 'rapid', count: 1 },
+    ]);
   });
 });

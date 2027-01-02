@@ -703,6 +703,84 @@ describe('LichessBotAdapter', () => {
     await adapter.close();
   });
 
+  test('startNewGame ignores stale previous gameStart, challenges with voted timeControl, and opens fresh game stream', async () => {
+    const challengeBodies: string[] = [];
+    let eventCalls = 0;
+
+    const mockFetch: FetchFn = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/account')) return Response.json({ id: 'mybot' });
+      if (url.endsWith('/api/stream/event')) {
+        eventCalls += 1;
+        if (eventCalls === 1) {
+          return new Response(
+            ndjsonStream([`${JSON.stringify({ type: 'gameStart', game: { gameId: 'g1' } })}\n`]),
+          );
+        }
+        // Second event stream emits stale g1 first, then fresh g2
+        return new Response(
+          ndjsonStream([
+            `${JSON.stringify({ type: 'gameStart', game: { gameId: 'g1' } })}\n`,
+            `${JSON.stringify({ type: 'gameStart', game: { gameId: 'g2' } })}\n`,
+          ]),
+        );
+      }
+      if (url.endsWith('/api/bot/challenge/rival')) {
+        challengeBodies.push(String(init?.body ?? ''));
+        return Response.json({ challenge: { id: `ch-${challengeBodies.length}` } });
+      }
+      if (url.endsWith('/api/bot/game/stream/g1')) {
+        return new Response(
+          ndjsonStream([
+            `${JSON.stringify({
+              type: 'gameFull',
+              id: 'g1',
+              initialFen: 'startpos',
+              white: { id: 'mybot' },
+              black: { id: 'rival' },
+              state: { moves: 'e2e4', status: 'resign', winner: 'white' },
+            })}\n`,
+          ]),
+        );
+      }
+      if (url.endsWith('/api/bot/game/stream/g2')) {
+        return new Response(
+          ndjsonStream([
+            `${JSON.stringify({
+              type: 'gameFull',
+              id: 'g2',
+              initialFen: 'startpos',
+              white: { id: 'rival' },
+              black: { id: 'mybot' },
+              state: { moves: '', status: 'started' },
+            })}\n`,
+          ]),
+        );
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    const adapter = new LichessBotAdapter({
+      token: 'tok',
+      apiUrl: 'https://lichess.test',
+      opponent: 'rival',
+      fetchFn: mockFetch,
+    });
+    const first = await adapter.startMatch('blitz');
+    expect(first.gameId).toBe('g1');
+
+    const phases: string[] = [];
+    const next = await adapter.startNewGame('rapid', undefined, (p) => phases.push(p));
+    expect(phases).toEqual(['matchmaking']);
+    expect(next?.gameId).toBe('g2');
+    expect(next?.status).toBe('ongoing');
+    expect(challengeBodies.length).toBe(2);
+    expect(challengeBodies[0]).toContain('clock.limit=180');
+    expect(challengeBodies[1]).toContain('clock.limit=600');
+    expect(adapter.previewUrl()).toBe('https://lichess.test/g2');
+    await adapter.close();
+  });
+
   test('close cancels pending waits cleanly and is idempotent', async () => {
     const adapter = new LichessBotAdapter({ token: 'tok', apiUrl: 'https://lichess.test' });
     const pending = adapter.waitForUpdate();
