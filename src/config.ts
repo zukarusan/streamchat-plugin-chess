@@ -179,7 +179,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     chatChannels: parseCsv(env.CHAT_CHANNELS),
     voteMinSeconds,
     voteMaxSeconds,
-    votePrefix: env.VOTE_PREFIX !== undefined ? env.VOTE_PREFIX : '!move ',
+    votePrefix: env.VOTE_PREFIX !== undefined ? env.VOTE_PREFIX : '',
     timeControl: timeControlRaw,
     boardAdapter: boardAdapterRaw,
     lichessToken: (env.LICHESS_TOKEN || '').trim(),

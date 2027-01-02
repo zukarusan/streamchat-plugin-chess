@@ -37,7 +37,7 @@ No real chat needed: run `bun run fake:gateway` in one terminal (listens on `GAT
 
 ## Vote Rules
 
-- Command prefix: `!move ` (configurable via `VOTE_PREFIX`, case-insensitive, single trimmed move token).
+- Command prefix: empty by default (`VOTE_PREFIX=""`), accepting bare moves (e.g. `e4`, `Nc6`, `g1f3`) as well as optional `!move <move>` (case-insensitive, single trimmed move token). Set a non-empty `VOTE_PREFIX` (e.g. `!move `) to require that prefix.
 - Legal moves only: validated locally via `chess.js` against the live FEN (SAN and UCI accepted).
 - Deduplication: `(platform, user_id || username.toLowerCase())` per vote window, **latest valid vote wins**.
 - Tie-break: **earliest** surviving vote (timestamp, then arrival order).
@@ -56,7 +56,7 @@ See [`.env.example`](.env.example). Never commit secrets (`LICHESS_TOKEN`) or br
 | `CHAT_CHANNELS` | _(all)_ | Comma-separated channel filter |
 | `VOTE_MIN_SECONDS` | `3` | Inclusive minimum window seconds |
 | `VOTE_MAX_SECONDS` | `10` | Inclusive maximum window seconds |
-| `VOTE_PREFIX` | `!move ` | Case-insensitive command prefix |
+| `VOTE_PREFIX` | _(empty)_ | Default empty accepts bare moves + optional `!move `; set non-empty (e.g. `!move `) to require a prefix |
 | `MATCH_TIME_CONTROL` | `blitz` | `bullet`, `blitz`, or `rapid` |
 | `BOARD_ADAPTER` | `lichess` | `lichess` or `chesscom` |
 | `LICHESS_TOKEN` | _(required for lichess)_ | Bot account API token |
